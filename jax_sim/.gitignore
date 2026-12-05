@@ -13,3 +13,8 @@ validation/*.log
 !validation/stepfuzz_DefaultSmall.log
 # copies of private competition bots (e.g. the Rush logging copy) stay local
 validation/bots/rushlog/
+# JAX translation of the private Rush bot and its tooling: local only unless you choose to share it
+bcjax/rush.py
+rush_sweep.py
+validation/rush_agreement.py
+validation/agree_*.txt

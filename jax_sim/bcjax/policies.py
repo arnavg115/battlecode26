@@ -43,7 +43,7 @@ def random_policy(sim, S, key):
     """K uniformly random steps per robot (mostly no-ops once validity is checked, but exercises every rule)."""
     k1, k2, k3 = jax.random.split(key, 3)
     shape = (sim.R, sim.K)
-    op = jax.random.randint(k1, shape, 0, C.NUM_OPS)
+    op = jax.random.randint(k1, shape, 0, C.OP_DISINTEGRATE)  # every op except self-destruct
     arg = jax.random.randint(k2, shape, 0, C.NUM_TARGETS)
     val = jnp.where(op == C.OP_SQUEAK, jax.random.randint(k3, shape, 0, 1 << 20), 0)
     return jnp.stack([op, arg, val], axis=-1)

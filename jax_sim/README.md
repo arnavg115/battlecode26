@@ -77,7 +77,13 @@ squeak, as in the engine. Team shared arrays are `S.shared[team]`.
 
 `step()` takes actions chosen at the start of the round. `step_fn(static, S, action_fn)` instead
 calls `action_fn(S, slot)` at each robot's own turn, so it sees everything that already happened that
-round, like a real bot does. The older 6-number format `[turn, move, type, target, order, cheese]`
+round, like a real bot does.
+It runs after the robot's begin-of-turn processing (cooldowns ticked, carried rats dropped), like
+bot code in the engine. For scripted bots that remember things between turns, pass `mem=` (any
+pytree, e.g. per-robot arrays). `action_fn(S, slot, mem)` then returns `(steps, mem)`, and the
+memory is threaded through every turn. The engine's validity checks are exposed as pure
+functions (`sim.can_attack`, `can_move`, `can_build`, `can_carry`, `can_place_trap`, …), so a
+policy can dry-run "if `canX`, do X" logic on a copy of the state. The older 6-number format `[turn, move, type, target, order, cheese]`
 (`order`: 0 = move then act, 1 = act then move) is still accepted and converted by
 `bcjax.env.legacy_to_steps`.
 

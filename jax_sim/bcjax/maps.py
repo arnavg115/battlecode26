@@ -233,3 +233,50 @@ def _bfs_jax(md: MapData) -> np.ndarray:
 
         out[chir] = np.asarray(run(valid_j)).reshape(n, n)
     return out
+
+
+def compute_rat_dist(md: MapData) -> np.ndarray:
+    """dist[target, source] = fewest 8-connected moves for a 1x1 rat around walls (int16, -1 = unreachable).
+    Used by scripted policies (e.g. the Rush translation) as a stand-in for the bots' own pathfinding."""
+    import jax
+    import jax.numpy as jnp
+
+    key = hashlib.sha1(md.walls.tobytes() + bytes([md.width, md.height])).hexdigest()[:16]
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache = os.path.join(CACHE_DIR, f"ratdist_{md.name}_{key}.npy")
+    if os.path.exists(cache):
+        return np.load(cache)
+    w, h, n = md.width, md.height, md.num_tiles
+    free = jnp.asarray(~md.walls.reshape(h, w))
+
+    def shift(a, dx, dy):
+        a = jnp.roll(a, (dy, dx), axis=(-2, -1))
+        if dy > 0:
+            a = a.at[..., :dy, :].set(False)
+        elif dy < 0:
+            a = a.at[..., dy:, :].set(False)
+        if dx > 0:
+            a = a.at[..., :, :dx].set(False)
+        elif dx < 0:
+            a = a.at[..., :, dx:].set(False)
+        return a
+
+    @jax.jit
+    def run(free):
+        start = jnp.eye(n, dtype=bool).reshape(n, h, w)
+        dist = jnp.where(start, jnp.int16(0), jnp.int16(-1))
+
+        def body(c):
+            reached, frontier, dist, d = c
+            nf = jnp.zeros_like(frontier)
+            for k in range(8):
+                nf = nf | shift(frontier, int(C.DX[k]), int(C.DY[k]))
+            nf = nf & free[None] & ~reached
+            return reached | nf, nf, jnp.where(nf, (d + 1).astype(jnp.int16), dist), d + 1
+
+        _, _, dist, _ = jax.lax.while_loop(lambda c: c[1].any(), body, (start, start, dist, jnp.int32(0)))
+        return dist
+
+    out = np.asarray(run(free)).reshape(n, n)
+    np.save(cache, out)
+    return out

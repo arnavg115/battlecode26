@@ -57,12 +57,28 @@ def next_int_bound_pow2(s, bound: int):
 
 
 def next_int_range(s, origin: int, bound: int):
+    """RandomGenerator.nextInt(origin, bound) for Python-int bounds (see next_int_range_dyn for traced ones)."""
+    return _next_int_range(s, origin, bound)
+
+
+def next_int_range_dyn(s, origin, bound):
+    """nextInt(origin, bound) where bound may be a traced value (e.g. map width)."""
+    n = (bound - origin).astype(jnp.uint32)
+    s, r = next_bits(s, 32)
+    pow2 = (n & (n - 1)) == 0
+    v = jnp.where(pow2, r & (n - 1), (r >> 1) % jnp.maximum(n, 1))
+    return s, v.astype(jnp.int32) + origin
+
+
+def _next_int_range(s, origin: int, bound: int):
     """RandomGenerator.nextInt(origin, bound) (Java 17+ default, used by GameWorld.spawnCheese).
 
     The rejection loop only fires for u > 2^31 - n (probability ~n / 2^31) and is not modelled.
     """
     n = bound - origin
     s, r = next_bits(s, 32)
+    if n & (n - 1) == 0:  # power of two: low bits of nextInt()
+        return s, (r & np.uint32(n - 1)).astype(jnp.int32) + origin
     u = r >> 1
     return s, (u % np.uint32(n)).astype(jnp.int32) + origin
 

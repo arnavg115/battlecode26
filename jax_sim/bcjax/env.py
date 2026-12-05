@@ -512,17 +512,84 @@ class Sim:
         ok = m & S.alive[k] & self.turn_ready(S, k) & (d >= 0) & (d < 8)
         return rset(S, k, ok, dir=d, cd_turn=S.cd_turn[k] + C.TURNING_COOLDOWN), ok
 
-    # ------------------------------------------------------------------ rat actions
-    def attack(self, st, S, k, tx, ty, spend, m):
+    # ------------------------------------------------------------------ pure validity checks (canX)
+    def can_attack(self, st, S, k, tx, ty, spend=0):
+        spend = jnp.asarray(spend, i32)
         t = self.robot_at(S, tx, ty)
         tt = jnp.maximum(t, 0)
         is_king = S.rtype[k] == C.KING
         d2 = (S.x[k] - tx) ** 2 + (S.y[k] - ty) ** 2
-        ok = (m & self.act_ready(S, k) & (S.rtype[k] != C.CAT)
-              & self.can_act_loc(S, k, tx, ty, self.VIS_R2[S.rtype[k]])
-              & (d2 > 0) & (d2 <= jnp.where(is_king, C.RAT_KING_ATTACK_DISTANCE_SQUARED, C.ATTACK_DISTANCE_SQUARED))
-              & self.passable(st, S, tx, ty) & (self.all_cheese(S, k) >= spend) & (spend >= 0)
-              & (t >= 0) & (S.team[tt] != S.team[k]))
+        return (self.act_ready(S, k) & (S.rtype[k] != C.CAT)
+                & self.can_act_loc(S, k, tx, ty, self.VIS_R2[S.rtype[k]])
+                & (d2 > 0) & (d2 <= jnp.where(is_king, C.RAT_KING_ATTACK_DISTANCE_SQUARED, C.ATTACK_DISTANCE_SQUARED))
+                & self.passable(st, S, tx, ty) & (self.all_cheese(S, k) >= spend) & (spend >= 0)
+                & (t >= 0) & (S.team[tt] != S.team[k]))
+
+    def can_pickup(self, S, k, tx, ty):
+        return ((S.rtype[k] != C.CAT) & self.can_act_loc(S, k, tx, ty, C.CHEESE_PICK_UP_RADIUS_SQUARED)
+                & (S.cheese[self.idx(tx, ty)] > 0) & (S.throw_dir[k] < 0))
+
+    def can_transfer(self, S, k, tx, ty, amount=0):
+        t = self.robot_at(S, tx, ty)
+        tt = jnp.maximum(t, 0)
+        amt = jnp.where(amount > 0, amount, S.rcheese[k])
+        return (self.can_act_loc(S, k, tx, ty, C.CHEESE_TRANSFER_RADIUS_SQUARED) & self.act_ready(S, k)
+                & (t >= 0) & (t != k) & (amt > 0) & (amt <= S.rcheese[k]) & (S.team[tt] == S.team[k])
+                & (S.rtype[k] == C.BABY) & (S.rtype[tt] == C.KING))
+
+    def can_place_dirt(self, st, S, k, tx, ty):
+        i = self.idx(tx, ty)
+        tm = self.tteam(S, k)
+        return (self.act_ready(S, k) & self.can_act_loc(S, k, tx, ty, self.build_r2(S, k))
+                & (S.dirt_count[tm] > 0) & (self.all_cheese(S, k) >= C.PLACE_DIRT_CHEESE_COST) & ~st.walls[i]
+                & (self.robot_at(S, tx, ty) < 0) & ~S.dirt[i] & ~st.mine_mask[i])
+
+    def can_place_trap(self, st, S, k, tx, ty, kind):
+        kind = jnp.asarray(kind, i32)
+        i = self.idx(tx, ty)
+        tm = self.tteam(S, k)
+        ki = kind - 1
+        r2 = jnp.where(S.rtype[k] == C.KING, C.RAT_KING_BUILD_DISTANCE_SQUARED, C.BUILD_DISTANCE_SQUARED)
+        return (self.act_ready(S, k) & (S.rtype[k] != C.CAT) & self.can_act_loc(S, k, tx, ty, r2)
+                & ((kind != C.TRAP_CAT) | self.cat_traps_allowed(S, S.team[k])) & self.passable(st, S, tx, ty)
+                & (self.robot_at(S, tx, ty) < 0) & (S.trap[tm % 2, i] == C.TRAP_NONE)
+                & (S.trap_count[tm % 2, ki] < jnp.asarray(C.TRAP_MAX)[ki])
+                & (self.all_cheese(S, k) >= jnp.asarray(C.TRAP_COST)[ki]) & ~st.mine_mask[i])
+
+    def rat_cost(self, S, team):
+        return C.BUILD_ROBOT_BASE_COST + C.BUILD_ROBOT_COST_INCREASE * (S.n_baby[team] // C.NUM_ROBOTS_FOR_COST_INCREASE)
+
+    def can_build(self, st, S, k, tx, ty):
+        tm = self.tteam(S, k)
+        return ((S.rtype[k] == C.KING) & self.can_act_loc(S, k, tx, ty, C.BUILD_ROBOT_RADIUS_SQUARED)
+                & self.act_ready(S, k) & (S.gcheese[tm] >= self.rat_cost(S, tm)) & (self.robot_at(S, tx, ty) < 0)
+                & self.passable(st, S, tx, ty) & (~S.alive).any())
+
+    def can_carry(self, S, k, tx, ty):
+        t = self.robot_at(S, tx, ty)
+        tt = jnp.maximum(t, 0)
+        enemy = S.team[tt] != S.team[k]
+        recent = enemy & (S.last_grabber[tt] == S.uid[k]) & (S.tsince[tt] < C.SAME_ROBOT_CARRY_COOLDOWN_TURNS)
+        grabbable = ~self.can_sense(S, tt, S.x[k], S.y[k]) | ~enemy | (S.hp[tt] + C.HEALTH_GRAB_THRESHOLD < S.hp[k])
+        return (self.can_act_loc(S, k, tx, ty, 2) & self.act_ready(S, k) & (S.rtype[k] == C.BABY)
+                & (S.carrying[k] < 0) & (jnp.abs(tx - S.x[k]) <= 1) & (jnp.abs(ty - S.y[k]) <= 1)
+                & (t >= 0) & (S.rtype[tt] == C.BABY) & (S.throw_dir[tt] < 0) & (t != k) & ~recent & grabbable)
+
+    def can_throw(self, st, S, k):
+        d = S.dir[k]
+        nx, ny = S.x[k] + self.DX[d], S.y[k] + self.DY[d]
+        return (self.act_ready(S, k) & (S.rtype[k] == C.BABY) & (S.carrying[k] >= 0) & self.passable(st, S, nx, ny)
+                & (self.robot_at(S, nx, ny) < 0))
+
+    def can_drop(self, st, S, k, d):
+        nx, ny = S.x[k] + self.DX[d], S.y[k] + self.DY[d]
+        return (self.act_ready(S, k) & (S.rtype[k] == C.BABY) & (S.carrying[k] >= 0) & (d >= 0) & (d < 8)
+                & self.passable(st, S, nx, ny) & (self.robot_at(S, nx, ny) < 0))
+
+    def attack(self, st, S, k, tx, ty, spend, m):
+        t = self.robot_at(S, tx, ty)
+        tt = jnp.maximum(t, 0)
+        ok = m & self.can_attack(st, S, k, tx, ty, spend)
         S = rset(S, k, ok, cd_act=S.cd_act[k] + self.scaled(S, k, self.ACTION_CD[S.rtype[k]]))
         S = self.add_cheese(S, k, -spend, ok & (spend > 0))
         dmg = C.RAT_BITE_DAMAGE + jnp.where(spend > 0, jnp.ceil(jnp.sqrt(spend.astype(jnp.float32))).astype(i32), 0)
@@ -539,8 +606,7 @@ class Sim:
         avail = S.cheese[i]
         amt = jnp.where(amount == 0, avail, jnp.clip(amount, 0, avail))
         is_king = S.rtype[k] == C.KING
-        ok = (m & (S.rtype[k] != C.CAT) & self.can_act_loc(S, k, tx, ty, C.CHEESE_PICK_UP_RADIUS_SQUARED)
-              & (avail > 0) & (S.throw_dir[k] < 0))
+        ok = m & self.can_pickup(S, k, tx, ty)
         S = S._replace(cheese=mset(S.cheese, i, avail - amt, ok))
         S = self.add_cheese(S, k, amt, ok)
         tm = self.tteam(S, k)
@@ -552,9 +618,7 @@ class Sim:
         t = self.robot_at(S, tx, ty)
         tt = jnp.maximum(t, 0)
         amt = jnp.where(amount > 0, amount, S.rcheese[k])
-        ok = (m & self.can_act_loc(S, k, tx, ty, C.CHEESE_TRANSFER_RADIUS_SQUARED) & self.act_ready(S, k)
-              & (t >= 0) & (t != k) & (amt > 0) & (amt <= S.rcheese[k]) & (S.team[tt] == S.team[k])
-              & (S.rtype[k] == C.BABY) & (S.rtype[tt] == C.KING))
+        ok = m & self.can_transfer(S, k, tx, ty, amount)
         S = rset(S, k, ok, rcheese=S.rcheese[k] - amt)
         tm = self.tteam(S, k)
         S = S._replace(gcheese=mset(S.gcheese, tm, S.gcheese[tm] + amt, ok),
@@ -568,9 +632,7 @@ class Sim:
     def place_dirt(self, st, S, k, tx, ty, m):
         i = self.idx(tx, ty)
         tm = self.tteam(S, k)
-        ok = (m & self.act_ready(S, k) & self.can_act_loc(S, k, tx, ty, self.build_r2(S, k))
-              & (S.dirt_count[tm] > 0) & (self.all_cheese(S, k) >= C.PLACE_DIRT_CHEESE_COST) & ~st.walls[i]
-              & (self.robot_at(S, tx, ty) < 0) & ~S.dirt[i] & ~st.mine_mask[i])
+        ok = m & self.can_place_dirt(st, S, k, tx, ty)
         S = S._replace(dirt=mset(S.dirt, i, True, ok), dirt_count=mset(S.dirt_count, tm, S.dirt_count[tm] - 1, ok))
         return rset(S, k, ok, cd_act=S.cd_act[k] + self.scaled(S, k, C.DIG_COOLDOWN))
 
@@ -596,12 +658,7 @@ class Sim:
         tm = self.tteam(S, k)
         ki = kind - 1
         cost = jnp.asarray(C.TRAP_COST)[ki]
-        r2 = jnp.where(S.rtype[k] == C.KING, C.RAT_KING_BUILD_DISTANCE_SQUARED, C.BUILD_DISTANCE_SQUARED)
-        ok = (m & self.act_ready(S, k) & (S.rtype[k] != C.CAT) & self.can_act_loc(S, k, tx, ty, r2)
-              & ((kind != C.TRAP_CAT) | self.cat_traps_allowed(S, S.team[k])) & self.passable(st, S, tx, ty)
-              & (self.robot_at(S, tx, ty) < 0) & (S.trap[tm % 2, i] == C.TRAP_NONE)
-              & (S.trap_count[tm % 2, ki] < jnp.asarray(C.TRAP_MAX)[ki]) & (self.all_cheese(S, k) >= cost)
-              & ~st.mine_mask[i])
+        ok = m & self.can_place_trap(st, S, k, tx, ty, kind)
         S = rset(S, k, ok, cd_act=S.cd_act[k] + self.scaled(S, k, jnp.asarray(C.TRAP_ACTION_CD)[ki]))
         S = self.add_cheese(S, k, -cost, ok)
         return S._replace(trap=S.trap.at[tm % 2, i].set(jnp.where(ok, kind.astype(jnp.int8), S.trap[tm % 2, i])),
@@ -617,10 +674,8 @@ class Sim:
 
     def build_rat(self, st, S, k, tx, ty, m):
         tm = self.tteam(S, k)
-        cost = C.BUILD_ROBOT_BASE_COST + C.BUILD_ROBOT_COST_INCREASE * (S.n_baby[tm] // C.NUM_ROBOTS_FOR_COST_INCREASE)
-        ok = (m & (S.rtype[k] == C.KING) & self.can_act_loc(S, k, tx, ty, C.BUILD_ROBOT_RADIUS_SQUARED)
-              & self.act_ready(S, k) & (S.gcheese[tm] >= cost) & (self.robot_at(S, tx, ty) < 0)
-              & self.passable(st, S, tx, ty) & (~S.alive).any())
+        cost = self.rat_cost(S, tm)
+        ok = m & self.can_build(st, S, k, tx, ty)
         S = self.add_cheese(S, k, -cost, ok)
         S = rset(S, k, ok, cd_act=S.cd_act[k] + C.BUILD_ROBOT_COOLDOWN)
         S, _ = self.spawn(S, i32(C.BABY), S.team[k], tx, ty, S.dir[k], S.chir[k], ok)
@@ -637,11 +692,7 @@ class Sim:
         t = self.robot_at(S, tx, ty)
         tt = jnp.maximum(t, 0)
         enemy = S.team[tt] != S.team[k]
-        recent = enemy & (S.last_grabber[tt] == S.uid[k]) & (S.tsince[tt] < C.SAME_ROBOT_CARRY_COOLDOWN_TURNS)
-        grabbable = ~self.can_sense(S, tt, S.x[k], S.y[k]) | ~enemy | (S.hp[tt] + C.HEALTH_GRAB_THRESHOLD < S.hp[k])
-        ok = (m & self.can_act_loc(S, k, tx, ty, 2) & self.act_ready(S, k) & (S.rtype[k] == C.BABY)
-              & (S.carrying[k] < 0) & (jnp.abs(tx - S.x[k]) <= 1) & (jnp.abs(ty - S.y[k]) <= 1)
-              & (t >= 0) & (S.rtype[tt] == C.BABY) & (S.throw_dir[tt] < 0) & (t != k) & ~recent & grabbable)
+        ok = m & self.can_carry(S, k, tx, ty)
         ti = self.idx(S.x[tt], S.y[tt])
         S = rset(S, k, ok, carrying=tt)
         S = rset(S, tt, ok, tsince=0, carried_by=k, last_grabber=S.uid[k])
@@ -656,8 +707,7 @@ class Sim:
     def drop(self, st, S, k, d, m):
         nx, ny = S.x[k] + self.DX[d], S.y[k] + self.DY[d]
         c = S.carrying[k]
-        ok = (m & self.act_ready(S, k) & (S.rtype[k] == C.BABY) & (c >= 0) & (d >= 0) & (d < 8)
-              & self.passable(st, S, nx, ny) & (self.robot_at(S, nx, ny) < 0))
+        ok = m & self.can_drop(st, S, k, d)
         S = self.drop_carried(st, S, k, c, nx, ny, ok)
         S = rset(S, k, ok, carrying=-1)
         S = rset(S, k, ok, cd_act=S.cd_act[k] + self.scaled(S, k, C.THROW_RAT_COOLDOWN))
@@ -715,8 +765,7 @@ class Sim:
         nx, ny = S.x[k] + self.DX[d], S.y[k] + self.DY[d]
         c = S.carrying[k]
         cc = jnp.maximum(c, 0)
-        ok = (m & self.act_ready(S, k) & (S.rtype[k] == C.BABY) & (c >= 0) & self.passable(st, S, nx, ny)
-              & (self.robot_at(S, nx, ny) < 0))
+        ok = m & self.can_throw(st, S, k)
         S = rset(S, k, ok, cd_act=S.cd_act[k] + self.scaled(S, k, C.THROW_RAT_COOLDOWN))
         S = rset(S, cc, ok, tsince=0, carried_by=-1, carry_rem=0, throw_dir=d, throw_rem=C.THROW_DURATION,
                  x=S.x[k], y=S.y[k])
@@ -1079,9 +1128,13 @@ class Sim:
         return jax.lax.fori_loop(0, self.M, body, S)
 
     def robot_turn(self, st, S, k, a, key, m):
+        S = self.begin_turn(st, S, k, m)
+        return self.finish_turn(st, S, k, a, key, m)
+
+    def finish_turn(self, st, S, k, a, key, m):
+        """Player actions and end-of-turn processing (begin_turn must already have run)."""
         if a.ndim == 1:  # legacy [6] action vector
             a = legacy_to_steps(a, self.K)
-        S = self.begin_turn(st, S, k, m)
         S, quit = self.player_turn(st, S, k, a, m)
         S = self.end_turn(st, S, k, key, m)
         # disintegrate(): GameWorld.updateRobot destroys a terminated robot after processEndOfTurn
@@ -1090,11 +1143,15 @@ class Sim:
 
     SNAP_FIELDS = ("x", "y", "hp", "dir", "rcheese", "cd_move", "cd_act", "cd_turn", "rtype", "uid", "order")
 
-    def step_fn(self, st: Static, S: State, action_fn: Callable, snapshot: bool = False):
+    def step_fn(self, st: Static, S: State, action_fn: Callable, snapshot: bool = False, mem=None):
         """Play one round. action_fn(S, slot) -> int32[K, 3] steps (or a legacy int32[6]) is evaluated at each robot's turn.
 
         With snapshot=True also returns {field: int32[R]} holding each robot's state right after its
         own turn this round (what the engine writes to replays); -1 for robots that did not act.
+
+        With mem (any pytree, e.g. per-robot policy memory), action_fn is called as
+        action_fn(S, slot, mem) -> (steps, mem) and mem is threaded through every robot's turn;
+        the result then also includes the updated mem: (S, mem) or (S, snaps, mem).
         """
         S0 = S
         S = S._replace(round=S.round + 1)
@@ -1109,15 +1166,22 @@ class Sim:
         snaps = {f: jnp.full((self.R,), -1, i32) for f in self.SNAP_FIELDS}
 
         def body(i, c):
-            S, snaps = c
+            S, snaps, mem = c
             k = perm[i]
             run = S.alive[k] & (S.order[k] < limit)
-            S = self.robot_turn(st, S, k, action_fn(S, k), jax.random.fold_in(rkey, i), run)
+            # player code runs after processBeginningOfTurn (cooldowns ticked, carried rats dropped, ...)
+            S = self.begin_turn(st, S, k, run)
+            if mem is None:
+                a = action_fn(S, k)
+            else:
+                a, new_mem = action_fn(S, k, mem)
+                mem = jax.tree_util.tree_map(lambda n, o: jnp.where(run, n, o), new_mem, mem)
+            S = self.finish_turn(st, S, k, a, jax.random.fold_in(rkey, i), run)
             if snapshot:
                 snaps = {f: mset(v, k, getattr(S, f)[k], run) for f, v in snaps.items()}
-            return S, snaps
+            return S, snaps, mem
 
-        S, snaps = jax.lax.fori_loop(0, n_run, body, (S, snaps))
+        S, snaps, mem = jax.lax.fori_loop(0, n_run, body, (S, snaps, mem))
         S = S._replace(traveled=jnp.zeros_like(S.traveled))
         timeout = (S.round >= C.MAX_ROUNDS) & (S.winner < 0)
         S2, w, r = self.tiebreak(S)
@@ -1125,7 +1189,10 @@ class Sim:
         S = S._replace(done=S.winner >= 0)
         # finished games stay frozen
         S = jax.tree_util.tree_map(lambda a, b: jnp.where(S0.done, a, b), S0, S)
-        return (S, snaps) if snapshot else S
+        out = (S, snaps) if snapshot else (S,)
+        if mem is not None:
+            out = out + (mem,)
+        return out if len(out) > 1 else out[0]
 
     def step(self, st: Static, S: State, actions) -> State:
         """Play one round with pre-chosen actions int32[R, K, 3] (step lists, indexed by robot slot).
