@@ -1,0 +1,11 @@
+.venv/
+.cache/
+__pycache__/
+.pytest_cache/
+validation/classes/
+# regenerate with the commands in README; only the DefaultSmall fixtures are kept for the tests
+validation/*.bc26
+validation/*.log
+!validation/idle_DefaultSmall.bc26
+!validation/fuzz_DefaultSmall.bc26
+!validation/fuzz_DefaultSmall.log
