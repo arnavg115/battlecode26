@@ -1,12 +1,13 @@
 """Observations and example policies.  Everything here is vmappable over a batch of games.
 
-A policy is any function (sim, S, key) -> int32[R, ACTION_SIZE] giving one action per robot slot
-(rows for cats, dead slots and the other team are ignored / overwritten by the caller).
+A policy is any function (sim, S, key) -> int32[R, sim.K, 3] giving each robot slot a list of steps
+[op, arg, val] (see README).  Rows for cats, dead slots and the other team are ignored / overwritten.
 """
 import jax
 import jax.numpy as jnp
 
 from . import constants as C
+from .env import legacy_to_steps
 
 OBS_CHANNELS = ("wall", "dirt", "cheese", "mine", "own_baby", "own_king", "enemy_baby", "enemy_king", "cat",
                 "own_rat_trap", "own_cat_trap", "flying", "own_hp", "enemy_hp")
@@ -35,21 +36,17 @@ def observe(sim, st, S, team):
 
 
 def noop_policy(sim, S, key):
-    return jnp.zeros((sim.R, C.ACTION_SIZE), jnp.int32)
+    return jnp.zeros((sim.R, sim.K, C.STEP_SIZE), jnp.int32)
 
 
 def random_policy(sim, S, key):
-    """Uniformly random actions (mostly no-ops once validity is checked, but exercises every rule)."""
-    ks = jax.random.split(key, 6)
-    R = sim.R
-    return jnp.stack([
-        jax.random.randint(ks[0], (R,), 0, 9),
-        jax.random.randint(ks[1], (R,), 0, 9),
-        jax.random.randint(ks[2], (R,), 0, C.NUM_ACT_TYPES),
-        jax.random.randint(ks[3], (R,), 0, C.NUM_TARGETS),
-        jax.random.randint(ks[4], (R,), 0, 2),
-        jnp.zeros((R,), jnp.int32),
-    ], axis=1)
+    """K uniformly random steps per robot (mostly no-ops once validity is checked, but exercises every rule)."""
+    k1, k2, k3 = jax.random.split(key, 3)
+    shape = (sim.R, sim.K)
+    op = jax.random.randint(k1, shape, 0, C.NUM_OPS)
+    arg = jax.random.randint(k2, shape, 0, C.NUM_TARGETS)
+    val = jnp.where(op == C.OP_SQUEAK, jax.random.randint(k3, shape, 0, 1 << 20), 0)
+    return jnp.stack([op, arg, val], axis=-1)
 
 
 def _offset_index(dx, dy):
@@ -58,7 +55,7 @@ def _offset_index(dx, dy):
 
 
 def greedy_policy(sim, S, key, reserve: int = 300):
-    """A simple economy bot, as a baseline opponent:
+    """A simple economy bot, as a baseline opponent (one turn + move + action per turn):
       * baby rats bite adjacent enemies, otherwise collect the nearest cheese and bring it to the
         nearest own king once carrying >= 20 (always facing where they walk, acting before moving);
       * kings bite enemies in range and spawn a rat on a random neighbouring tile while team cheese
@@ -122,9 +119,11 @@ def greedy_policy(sim, S, key, reserve: int = 300):
     order = jnp.ones((R,), jnp.int32)  # act, then move
     # stay put next to the king while handing over / next to cheese while picking up
     move = jnp.where(transfer | pickup | can_bite, 0, move)
-    return jnp.stack([turn, move, typ, tgt, order, jnp.zeros((R,), jnp.int32)], axis=1).astype(jnp.int32)
+    legacy = jnp.stack([turn, move, typ, tgt, order, jnp.zeros((R,), jnp.int32)], axis=1).astype(jnp.int32)
+    return legacy_to_steps(legacy, sim.K)
 
 
 def combine(S, actions_a, actions_b):
     """Team A's policy output for team A rats, team B's for team B rats."""
-    return jnp.where((S.team == C.TEAM_A)[:, None], actions_a, actions_b)
+    mask = (S.team == C.TEAM_A).reshape((-1,) + (1,) * (actions_a.ndim - 1))
+    return jnp.where(mask, actions_a, actions_b)

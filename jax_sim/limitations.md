@@ -5,15 +5,16 @@ how to use bcjax; this file is what to keep in mind before trusting results from
 
 ## What a policy can and can't do
 
-- **One turn, one move, one action per robot per turn.** The engine lets a bot call as many
-  methods as its cooldowns and bytecode allow. A real bot can pick up cheese several times (pickup
-  has no cooldown), remove several traps, or pick up cheese and then bite in the same turn. bcjax
-  allows exactly one of each slot.
-- **No communication.** Squeaks, the shared array, the persistent array and messages are not in
-  the action space. As a side effect, cats never turn toward squeaks, which they do in attack mode
-  in the engine.
-- **Missing calls:** partial cheese pickup (`pickUpCheese(loc, amount)`), `resign()` and
-  `disintegrate()`. Pickup always takes the whole pile.
+- **At most `max_steps` steps per turn** (default 4). A Java bot can make as many calls as its
+  cooldowns and bytecode allow. Most turns need 3 or fewer (turn, move, one cooldown action), but
+  bots that pick up many piles or remove many traps in one turn need a larger `max_steps`, which
+  slows every step (see Performance).
+- **Squeak inbox is capped** at `inbox` messages per robot (default 16). When it is full, newer
+  squeaks are dropped. The engine's queue is unbounded, so a robot surrounded by many squeaking
+  teammates within 5 rounds can see a different inbox. Cats react to the *oldest* message, which
+  dropping the newest preserves, unless more than `inbox` messages arrived within the 5-round window.
+- **Missing calls:** `resign()`, `disintegrate()` and the persistent array (the engine never
+  initialises it, so writing to it throws anyway).
 - **No bytecode limit, no exceptions, no fog of war.** Policies see the whole `State`. Code that
   would be too slow, or that crashes a Java bot, has no equivalent here. If you train in bcjax, the
   resulting bot still has to fit in 17,500 bytecodes per turn in Java. `observe()` is fully
@@ -56,6 +57,9 @@ What was checked against the Java engine (details in the README):
 - **Idle bots on 7 maps, up to 1310 rounds.** Cats, cheese spawns, king starvation and the
   end-of-game result match exactly.
 - **Fuzz bots on 5 maps.** About 59,000 robot-turns match field by field, plus team stats every round.
+- **Multi-step fuzz bots on 2 maps.** About 20,500 robot-turns with up to 4 steps per turn, squeaks
+  and shared-array writes match. Squeak delivery is only observable through cats, so rats' inbox
+  contents and shared-array values are covered by unit tests, not engine comparison.
 
 What has **not** been checked:
 
@@ -79,9 +83,9 @@ What has **not** been checked:
 
 ## Performance and environment
 
-- **Not faster than Java on CPU.** It does about 650 game-rounds/s on an M1 Pro, and batching
-  doesn't help on CPU. Inside each game, robots take turns one after another, and under `vmap`
-  every rule branch runs for every robot turn.
+- **Not faster than Java on CPU.** It does about 170–220 game-rounds/s on an M1 Pro with
+  `max_steps=4` (about 600–700 with one action per turn), and batching doesn't help on CPU. Inside
+  each game, robots take turns one after another, and under `vmap` every rule runs for every step.
 - **GPU speed hasn't been measured.** `colab_benchmark.ipynb` exists to find out.
 - **Slow compiles:** 50–100 s per map and batch size on CPU.
 - **Java is needed for exact cats.** `BfsTable.java` builds the cat pathfinding table. Without

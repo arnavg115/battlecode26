@@ -112,7 +112,25 @@ ACT_REMOVE_RAT_TRAP = 13
 ACT_REMOVE_CAT_TRAP = 14
 NUM_ACT_TYPES = 15
 
-# action vector layout: [turn, move, act_type, target, order, cheese]
+# --- step-list actions (current format): int32[R, max_steps, 3], each step = [op, arg, val] ---
+# op 1..14 = the ACT_* action above (arg = target index, val = cheese / amount, 0 = default)
+OP_NONE = 0
+OP_TURN = 15  # arg = direction 0..7
+OP_MOVE = 16  # arg = direction 0..7
+OP_SQUEAK = 17  # val = message content (one squeak per robot per turn)
+OP_WRITE_SHARED = 18  # kings only: arg = index 0..63, val = value 0..1023
+NUM_OPS = 19
+S_OP, S_ARG, S_VAL = range(3)
+STEP_SIZE = 3
+
+# --- messages / shared array ---
+SQUEAK_RADIUS_SQUARED = 16
+MESSAGE_ROUND_DURATION = 5
+MAX_MESSAGES_SENT_ROBOT = 1
+SHARED_ARRAY_SIZE = 64
+COMM_ARRAY_MAX_VALUE = 1023
+
+# legacy action vector layout (still accepted): [turn, move, act_type, target, order, cheese]
 A_TURN, A_MOVE, A_TYPE, A_TARGET, A_ORDER, A_CHEESE = range(6)
 ACTION_SIZE = 6
 # Target offsets: 5x5 window around the acting robot, index = (dy + 2) * 5 + (dx + 2)

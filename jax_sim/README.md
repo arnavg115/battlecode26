@@ -3,8 +3,8 @@
 A port of the Battlecode 2026 game rules (rats, rat kings, cats, cheese, dirt, traps, carrying and
 throwing) to pure JAX functions. You can `jit` it, `vmap` it over thousands of games, and run it on a
 GPU. It is meant for training learned policies (RL or self-play) against the real rules. It does
-**not** run Java bots: a team's "player code" is a policy that outputs one small action vector per
-robot per turn.
+**not** run Java bots: a team's "player code" is a policy that outputs a short list of steps per
+robot per turn (turns, moves, actions, squeaks, shared-array writes).
 
 ## Setup
 
@@ -25,12 +25,12 @@ from bcjax.env import Sim
 from bcjax.maps import load_map
 from bcjax import policies as P
 
-sim = Sim(load_map("DefaultSmall"), max_robots=64)            # one Sim per map (static shapes)
+sim = Sim(load_map("DefaultSmall"), max_robots=64, max_steps=4)  # one Sim per map (static shapes)
 reset = jax.jit(jax.vmap(lambda k: sim.reset(k, randomize_rng=True)))
 step = jax.jit(jax.vmap(sim.step, in_axes=(None, 0, 0)))       # map data shared, games batched
 
 S = reset(jax.random.split(jax.random.PRNGKey(0), 1024))       # 1024 games
-def policy(S, key):                                            # per game -> int32[R, 6]
+def policy(S, key):                                            # per game -> int32[R, K, 3]
     ka, kb = jax.random.split(key)
     return P.combine(S, P.greedy_policy(sim, S, ka), P.random_policy(sim, S, kb))
 for _ in range(100):
@@ -42,22 +42,44 @@ print(S.winner, S.done)                                        # -1 while runnin
 `P.observe(sim, sim.static, S, team)` returns a full-information image (14 channels × H × W) plus
 a small global vector. `bench.py` shows a whole `lax.scan` rollout under one `jit`.
 
-### Action vector (`int32[R, 6]`, one row per robot slot; cats and dead slots are ignored)
+### Actions: step lists (`int32[R, K, 3]`, one row per robot slot; cats and dead slots are ignored)
 
-| index | meaning |
-|---|---|
-| 0 `turn` | 0 = none, 1–8 = face direction `N, NE, E, SE, S, SW, W, NW` |
-| 1 `move` | 0 = none, 1–8 = move in that direction |
-| 2 `type` | 0 none, 1 attack (bite), 2 pick up cheese, 3 transfer cheese to king, 4 place dirt, 5 remove dirt, 6 place rat trap, 7 place cat trap, 8 build rat (kings), 9 carry rat, 10 throw (facing direction), 11 drop, 12 become rat king, 13 remove rat trap, 14 remove cat trap |
-| 3 `target` | tile in the 5×5 window around the robot: `(dy+2)*5 + (dx+2)`; 12 = own tile |
-| 4 `order` | 0 = move then act, 1 = act then move (the turn always happens first) |
-| 5 `cheese` | attack: extra cheese to spend (bite damage + ceil(sqrt)); transfer: amount (0 = all) |
+Each robot gets up to `K = max_steps` steps per turn, run in order. Each step is `[op, arg, val]`:
 
-Each action is checked with the engine's own `canX` rules at the moment it runs. Invalid actions do
-nothing, just like a caught `GameActionException`. The target is relative to the robot's position
-*when the action runs*, so with `order=0` it is measured after the move. `step()` takes actions chosen
-at the start of the round. `step_fn(static, S, action_fn)` instead calls `action_fn(S, slot)` at each
-robot's own turn, so it sees everything that already happened that round, like a real bot does.
+| op | step | arg | val |
+|---|---|---|---|
+| 0 | none | | |
+| 1 | attack (bite) | target | extra cheese to spend (damage + ceil(sqrt)) |
+| 2 | pick up cheese | target | amount (0 = all) |
+| 3 | transfer cheese to a king | target | amount (0 = all raw cheese) |
+| 4 / 5 | place / remove dirt | target | |
+| 6 / 7 | place rat / cat trap | target | |
+| 8 | build rat (kings) | target | |
+| 9 / 10 / 11 | carry / throw (facing direction) / drop rat | target (drop: adjacent tile) | |
+| 12 | become rat king | | |
+| 13 / 14 | remove rat / cat trap | target | |
+| 15 | turn | direction 0–7 = `N, NE, E, SE, S, SW, W, NW` | |
+| 16 | move | direction 0–7 | |
+| 17 | squeak | | message content |
+| 18 | write shared array (kings) | index 0–63 | value 0–1023 |
+
+`target` is a tile in the 5×5 window around the robot, `(dy+2)*5 + (dx+2)` (12 = own tile),
+measured from where the robot is *when that step runs*. Each step is checked with the engine's own
+`canX` rules at that moment, and invalid steps do nothing, just like a caught
+`GameActionException`. So anything a Java bot could do in one turn is expressible, as long as it fits
+in K steps: for example pick up two piles and then bite, or act, then turn, then move without the
+strafe penalty. Cooldowns still limit a robot to one move, one turn and one cooldown action per turn.
+
+Squeaks follow `GameWorld.squeak`: one per robot per turn, delivered to ground robots within r²=16
+that are teammates or cats. Each robot's inbox is `S.msg_*` (`[R, inbox]`: content, round, sender
+location and uid), and messages expire after 5 rounds. Cats in attack mode turn toward the oldest
+squeak, as in the engine. Team shared arrays are `S.shared[team]`.
+
+`step()` takes actions chosen at the start of the round. `step_fn(static, S, action_fn)` instead
+calls `action_fn(S, slot)` at each robot's own turn, so it sees everything that already happened that
+round, like a real bot does. The older 6-number format `[turn, move, type, target, order, cheese]`
+(`order`: 0 = move then act, 1 = act then move) is still accepted and converted by
+`bcjax.env.legacy_to_steps`.
 
 ## How close is it to the real engine?
 
@@ -80,6 +102,10 @@ Checked against the Java engine (`validation/`):
   dirt, trap counts, transferred cheese and cat damage every round, and the winner and final round.
   The games include building, carrying and throwing, dirt, placing and triggering traps, bites,
   cheese pickup and transfer, and becoming a rat king.
+* **Multi-step fuzz bots on 2 maps** (DefaultSmall, Meow). `validation/bots/stepfuzzplayer` takes
+  1–4 steps per turn, including squeaks (about 4,000), shared-array writes and partial pickups and
+  transfers. About 20,500 robot-turns match. Replaying the same log with squeaks removed breaks the
+  match at round 120, so squeaks really steered the cats in these games.
 
 `pytest jax_sim/tests` runs both comparisons on the DefaultSmall fixtures, plus invariant tests.
 
@@ -88,9 +114,11 @@ Checked against the Java engine (`validation/`):
 See [limitations.md](limitations.md) for the full list, including what validation hasn't covered.
 In short:
 
-* **Communication:** squeaks, the shared array, messages and `resign` are not in the action space.
-  Cats therefore never turn toward squeaks (in the engine they do in attack mode).
-* Partial cheese pickup (`pickUpCheese(loc, amount)`) is not supported; pickup takes all cheese on the tile.
+* `resign()`, `disintegrate()` and the persistent array aren't in the action space. The engine
+  never initialises the persistent array, so writing to it throws anyway.
+* A robot's squeak inbox holds `inbox` messages (default 16). When it is full, new squeaks are
+  dropped; the engine's queue is unbounded.
+* At most `max_steps` steps per turn.
 * There are no bytecode limits or exceptions: a policy can see the whole state. Use `observe` or
   build your own masked observation if you want the fog of war.
 * A full robot table (`max_robots`) silently blocks new spawns. 64–128 slots are plenty for most games.
@@ -101,9 +129,12 @@ In short:
 
 ## Performance
 
-Measured on an Apple M1 Pro **CPU** (DefaultSmall, greedy vs random, ~50 robots per game):
-roughly 600–700 game-rounds/s whether 1 or 128 games are batched, so about 3 s per 2000-round
-game. That is not faster than the Java engine. The first compile takes 50–100 s.
+Measured on an Apple M1 Pro **CPU** (DefaultSmall, greedy vs random, ~64 robots per game,
+`max_steps=4`): roughly 170–220 game-rounds/s whether 1 or 32 games are batched, so about 10 s per
+2000-round game. That is not faster than the Java engine. The first compile takes 50–100 s.
+Under `vmap` every rule is evaluated for every step, so cost grows with `max_steps`. Before
+multi-step turns (one action per turn) the same setup ran at about 600–700 game-rounds/s.
+Use the smallest `max_steps` your policy needs; the legacy format needs 3.
 
 The design targets accelerators. Each round is a sequential loop over robots, but every step is one
 fused set of array ops for the whole batch. So on a GPU the cost per round should stay roughly flat
@@ -122,7 +153,8 @@ CL=$PWD/jax_sim/validation/classes
 jax_sim/.venv/bin/python jax_sim/validation/compare_fuzz.py Hike jax_sim/validation/fuzz_Hike.bc26 jax_sim/validation/fuzz_Hike.log
 ```
 
-For the cats-and-economy check, use `idleplayer` and `compare_replay.py <map> <replay>`.
+For the cats-and-economy check, use `idleplayer` and `compare_replay.py <map> <replay>`. For
+multi-step turns and squeaks, use `stepfuzzplayer` with the same `compare_fuzz.py`.
 
 ## Layout
 

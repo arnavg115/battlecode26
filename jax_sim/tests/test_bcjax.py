@@ -118,3 +118,50 @@ def test_matches_engine_fuzz_replay():
     out = _run("compare_fuzz.py", "DefaultSmall", "jax_sim/validation/fuzz_DefaultSmall.bc26",
                "jax_sim/validation/fuzz_DefaultSmall.log")
     assert "ALL MATCH" in out, out
+
+
+def _steps(sim, rows):
+    """{slot: [[op, arg, val], ...]} -> int32[R, K, 3]."""
+    a = np.zeros((sim.R, sim.K, 3), np.int32)
+    for slot, steps in rows.items():
+        a[slot, :len(steps)] = steps
+    return jnp.asarray(a)
+
+
+def test_multi_action_squeaks_shared_array():
+    sim = Sim(load_map("DefaultSmall"), max_robots=16, max_steps=4, inbox=4)
+    step = jax.jit(sim.step)
+    S = sim.reset(jax.random.PRNGKey(0))
+    king = int(np.nonzero(np.asarray((S.rtype == C.KING) & (S.team == C.TEAM_A)))[0][0])
+    kx, ky = int(S.x[king]), int(S.y[king])
+    # round 1: the king builds a rat two tiles east and writes two shared-array slots in one turn
+    S = step(sim.static, S, _steps(sim, {king: [[C.ACT_BUILD_RAT, 14, 0], [C.OP_WRITE_SHARED, 3, 77],
+                                                [C.OP_WRITE_SHARED, 5, 1023], [C.OP_WRITE_SHARED, 6, 1024]]}))
+    assert list(np.asarray(S.shared[0, [3, 5, 6]])) == [77, 1023, 0]  # 1024 is out of range
+    baby = int(np.nonzero(np.asarray(S.alive & (S.rtype == C.BABY)))[0][0])
+    assert (int(S.x[baby]), int(S.y[baby])) == (kx + 2, ky)
+    # round 2: the baby picks up 10 of the 30 cheese on its tile, then the rest, then squeaks twice
+    S = S._replace(cheese=S.cheese.at[sim.idx(S.x[baby], S.y[baby])].set(30))
+    S = step(sim.static, S, _steps(sim, {baby: [[C.ACT_PICKUP, C.TARGET_SELF, 10], [C.ACT_PICKUP, C.TARGET_SELF, 0],
+                                                [C.OP_SQUEAK, 0, 42], [C.OP_SQUEAK, 0, 43]]}))
+    assert int(S.rcheese[baby]) == 30 and int(S.cheese[sim.idx(S.x[baby], S.y[baby])]) == 0
+    inbox = np.asarray(S.msg_valid[king])
+    assert inbox.sum() == 1  # second squeak in the same turn is rejected
+    j = int(np.argmax(inbox))
+    assert int(S.msg_val[king, j]) == 42 and (int(S.msg_x[king, j]), int(S.msg_y[king, j])) == (kx + 2, ky)
+    assert not np.asarray(S.msg_valid[baby]).any()  # no message to self
+    # messages expire after MESSAGE_ROUND_DURATION rounds
+    idle = _steps(sim, {})
+    for _ in range(C.MESSAGE_ROUND_DURATION - 1):
+        S = step(sim.static, S, idle)
+    assert np.asarray(S.msg_valid[king]).sum() == 1
+    S = step(sim.static, S, idle)
+    assert np.asarray(S.msg_valid[king]).sum() == 0
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(ROOT, "validation", "stepfuzz_DefaultSmall.log")),
+                    reason="engine step-fuzz fixture missing")
+def test_matches_engine_stepfuzz_replay():
+    out = _run("compare_fuzz.py", "DefaultSmall", "jax_sim/validation/stepfuzz_DefaultSmall.bc26",
+               "jax_sim/validation/stepfuzz_DefaultSmall.log")
+    assert "ALL MATCH" in out, out

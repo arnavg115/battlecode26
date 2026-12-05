@@ -9,3 +9,5 @@ validation/*.log
 !validation/idle_DefaultSmall.bc26
 !validation/fuzz_DefaultSmall.bc26
 !validation/fuzz_DefaultSmall.log
+!validation/stepfuzz_DefaultSmall.bc26
+!validation/stepfuzz_DefaultSmall.log

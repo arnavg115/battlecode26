@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from bcjax import constants as C
-from bcjax.env import Sim
+from bcjax.env import Sim, legacy_to_steps
 from bcjax.maps import load_map
 from battlecode.schema.Action import Action
 from battlecode.schema.Event import Event
@@ -72,20 +72,32 @@ def main(map_name, replay, log):
         eid_to_uid.setdefault(e, len(eid_to_uid))
     uid_to_eid = {u: e for e, u in eid_to_uid.items()}
     T = len(rounds)
-    A = np.zeros((T + 2, len(eid_to_uid) + 1, C.ACTION_SIZE), np.int32)
-    pat = re.compile(r"ACT (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)")
+    K = 4
+    A = np.zeros((T + 2, len(eid_to_uid) + 1, K, C.STEP_SIZE), np.int32)
+    act_pat = re.compile(r"ACT (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)")  # fuzzplayer (legacy format)
+    steps_pat = re.compile(r"STEPS (\d+) (\d+)((?: -?\d+ -?\d+ -?\d+)+)")  # stepfuzzplayer
     n_act = 0
     for line in open(log):
-        m = pat.search(line)
+        m = act_pat.search(line)
         if m:
             rnd, eid, *a = map(int, m.groups())
-            if eid in eid_to_uid and rnd <= T:
-                A[rnd, eid_to_uid[eid]] = a
-                n_act += 1
-    types = Counter(int(t) for t in A[..., C.A_TYPE].ravel() if t)
-    print(f"{n_act} logged decisions over {T} rounds; action types used: {dict(sorted(types.items()))}")
+            row = np.asarray(legacy_to_steps(np.array(a), K))
+        else:
+            m = steps_pat.search(line)
+            if not m:
+                continue
+            rnd, eid = int(m.group(1)), int(m.group(2))
+            vals = list(map(int, m.group(3).split()))
+            row = np.zeros((K, C.STEP_SIZE), np.int32)
+            row[:len(vals) // 3] = np.array(vals, np.int32).reshape(-1, 3)[:K]
+        if eid in eid_to_uid and rnd <= T:
+            A[rnd, eid_to_uid[eid]] = row
+            n_act += 1
+    ops = Counter(int(t) for t in A[..., C.S_OP].ravel() if t)
+    print(f"{n_act} logged turns over {T} rounds; ops used: {dict(sorted(ops.items()))}")
 
-    sim = Sim(md, max_robots=128)
+    # a big inbox so a full queue can't hide a squeak mismatch (the engine's queue is unbounded)
+    sim = Sim(md, max_robots=128, max_steps=K, inbox=256)
     S = sim.reset(jax.random.PRNGKey(0))
     Aj = jnp.asarray(A)
 

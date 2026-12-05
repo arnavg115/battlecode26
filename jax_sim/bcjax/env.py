@@ -97,6 +97,16 @@ class State(NamedTuple):
     cat_tx: jnp.ndarray  # target location as seen when the target was first picked (engine keeps the stale RobotInfo)
     cat_ty: jnp.ndarray
     sleep: jnp.ndarray
+    # --- communication ---
+    shared: jnp.ndarray  # int32[2, 64] team shared arrays (kings write, everyone reads)
+    msg_valid: jnp.ndarray  # bool[R, Q] squeak inbox (engine keeps an unbounded queue; Q = Sim.inbox)
+    msg_val: jnp.ndarray  # int32[R, Q] content
+    msg_round: jnp.ndarray  # int32[R, Q] round sent
+    msg_x: jnp.ndarray  # int32[R, Q] sender location when it squeaked
+    msg_y: jnp.ndarray
+    msg_sender: jnp.ndarray  # int32[R, Q] sender uid
+    msg_seq: jnp.ndarray  # int32[R, Q] arrival order (smallest valid = front of the queue)
+    next_msg_seq: jnp.ndarray
 
 
 def mset(a, i, v, m):
@@ -109,7 +119,13 @@ def rset(S: State, k, m, **kw) -> State:
 
 
 class Sim:
-    def __init__(self, md: MapData, max_robots: int = 128, bfs: np.ndarray = None):
+    def __init__(self, md: MapData, max_robots: int = 128, bfs: np.ndarray = None, max_steps: int = 4,
+                 inbox: int = 16):
+        """max_steps: actions (turn/move/act/squeak/...) a robot may take per turn.
+        inbox: squeak inbox slots per robot; when full, newer squeaks are dropped (keeps the oldest,
+        which is what cats react to)."""
+        self.K = max_steps
+        self.Q = inbox
         self.md = md
         self.W, self.H, self.N = md.width, md.height, md.num_tiles
         self.SYM = md.symmetry
@@ -403,6 +419,7 @@ class Sim:
                  throw_dir=-1, throw_rem=0, tsince=C.MAX_ROUNDS, last_grabber=-1, traveled=False,
                  rounds_alive=0, cat_path=cat_path, cat_state=0, cat_wp=0, cat_prev_wp=0, cat_turns=0,
                  cat_stuck=0, cat_target=-1, cat_tx=0, cat_ty=0, sleep=0)
+        S = S._replace(msg_valid=S.msg_valid.at[k].set(jnp.where(ok, False, S.msg_valid[k])))
         fx, fy, fm = self.footprint(S, k)
         S = S._replace(grid=S.grid.at[jnp.where(fm & ok, self.idx(fx, fy), self.N)].set(k, mode="drop"),
                        next_order=S.next_order + ok, next_uid=S.next_uid + ok)
@@ -437,7 +454,11 @@ class Sim:
             cd_move=zi, cd_turn=zi, chir=zi, order=jnp.full((R,), BIG), uid=zi - 1, carrying=zi - 1,
             carried_by=zi - 1, carry_rem=zi, throw_dir=zi - 1, throw_rem=zi, tsince=zi, last_grabber=zi - 1,
             traveled=jnp.zeros((R,), bool), rounds_alive=zi, cat_path=zi, cat_state=zi, cat_wp=zi,
-            cat_prev_wp=zi, cat_turns=zi, cat_stuck=zi, cat_target=zi - 1, cat_tx=zi, cat_ty=zi, sleep=zi)
+            cat_prev_wp=zi, cat_turns=zi, cat_stuck=zi, cat_target=zi - 1, cat_tx=zi, cat_ty=zi, sleep=zi,
+            shared=jnp.zeros((2, C.SHARED_ARRAY_SIZE), i32), msg_valid=jnp.zeros((R, self.Q), bool),
+            msg_val=jnp.zeros((R, self.Q), i32), msg_round=jnp.zeros((R, self.Q), i32),
+            msg_x=jnp.zeros((R, self.Q), i32), msg_y=jnp.zeros((R, self.Q), i32),
+            msg_sender=jnp.zeros((R, self.Q), i32), msg_seq=jnp.zeros((R, self.Q), i32), next_msg_seq=i32(0))
         for b in md.bodies:
             S, _ = self.spawn(S, i32(b.type), i32(b.team), i32(b.x), i32(b.y), i32(b.dir), i32(b.chirality),
                               jnp.bool_(True), cat_path=self.cat_path_index.get(b.id, 0))
@@ -512,13 +533,15 @@ class Sim:
         S = self.backstab(S, S.team[k], ok & ~tcat)
         return self.reap(st, S)
 
-    def pickup(self, st, S, k, tx, ty, m):
+    def pickup(self, st, S, k, tx, ty, amount, m):
+        """pickUpCheese(loc) when amount == 0, else pickUpCheese(loc, amount)."""
         i = self.idx(tx, ty)
-        amt = S.cheese[i]
+        avail = S.cheese[i]
+        amt = jnp.where(amount == 0, avail, jnp.clip(amount, 0, avail))
         is_king = S.rtype[k] == C.KING
         ok = (m & (S.rtype[k] != C.CAT) & self.can_act_loc(S, k, tx, ty, C.CHEESE_PICK_UP_RADIUS_SQUARED)
-              & (amt > 0) & (S.throw_dir[k] < 0))
-        S = S._replace(cheese=mset(S.cheese, i, 0, ok))
+              & (avail > 0) & (S.throw_dir[k] < 0))
+        S = S._replace(cheese=mset(S.cheese, i, avail - amt, ok))
         S = self.add_cheese(S, k, amt, ok)
         tm = self.tteam(S, k)
         S = S._replace(collected=mset(S.collected, tm, S.collected[tm] + amt, ok),
@@ -735,16 +758,14 @@ class Sim:
         S = self.process_traps(st, S, k, entered, ok)
         return self.reap(st, S)
 
-    def do_action(self, st, S, k, a, m):
-        typ = a[C.A_TYPE]
-        tgt = jnp.clip(a[C.A_TARGET], 0, C.NUM_TARGETS - 1)
+    def do_action(self, st, S, k, typ, tgt, spend, m):
+        tgt = jnp.clip(tgt, 0, C.NUM_TARGETS - 1)
         tx, ty = S.x[k] + self.TDX[tgt], S.y[k] + self.TDY[tgt]
-        spend = a[C.A_CHEESE]
-        m = m & S.alive[k]
+        m = m & S.alive[k] & (typ >= 1) & (typ < C.NUM_ACT_TYPES)
         drop_dir = jnp.where((jnp.abs(self.TDX[tgt]) <= 1) & (jnp.abs(self.TDY[tgt]) <= 1),
                              self.direction_to(i32(0), i32(0), self.TDX[tgt], self.TDY[tgt]), -1)
         S = self.attack(st, S, k, tx, ty, spend, m & (typ == C.ACT_ATTACK))
-        S = self.pickup(st, S, k, tx, ty, m & (typ == C.ACT_PICKUP))
+        S = self.pickup(st, S, k, tx, ty, spend, m & (typ == C.ACT_PICKUP))
         S = self.transfer(st, S, k, tx, ty, spend, m & (typ == C.ACT_TRANSFER))
         S = self.place_dirt(st, S, k, tx, ty, m & (typ == C.ACT_PLACE_DIRT))
         S, _ = self.remove_dirt(st, S, k, tx, ty, m & (typ == C.ACT_REMOVE_DIRT))
@@ -876,12 +897,17 @@ class Sim:
         leave = attack & (S.cat_turns[k] > 8)
         S = rset(S, k, leave, cat_turns=0, cat_state=0)
         hunt = attack & ~leave
+        # oldest squeak in the inbox, then the inbox is cleared (the cat turns toward it after sensing)
+        has_msg, mx, my = self.front_message(S, k)
+        S = S._replace(msg_valid=S.msg_valid.at[k].set(jnp.where(hunt, False, S.msg_valid[k])))
         # senseNearbyRobots: robots with a footprint tile within r^2 17 of the cat and inside its cone
         rx = S.x[:, None] + self.FDX[S.rtype, S.chir]
         ry = S.y[:, None] + self.FDY[S.rtype, S.chir]
         rm = self.FM[S.rtype, S.chir]
         in_circle = ((rx - S.x[k]) ** 2 + (ry - S.y[k]) ** 2 <= C.VISION_R2[C.CAT]) & rm
         sensed = (in_circle & jax.vmap(jax.vmap(lambda a, b: self.can_sense(S, k, a, b)))(rx, ry)).any(axis=1)
+        sq_dir = self.direction_to(S.x[k], S.y[k], mx, my)
+        S = rset(S, k, hunt & has_msg & (sq_dir != C.CENTER), dir=sq_dir)
         on_ground = S.alive & (S.carried_by < 0) & (S.throw_dir < 0)
         rat = (S.rtype != C.CAT) & on_ground & sensed
         # iteration order of GameWorld.getAllLocationsWithinRadiusSquared (x-major, flipped for chirality 1)
@@ -953,14 +979,62 @@ class Sim:
                     cd_turn=jnp.maximum(S.cd_turn[k] - C.COOLDOWNS_PER_TURN, 0),
                     cd_move=jnp.maximum(S.cd_move[k] - C.COOLDOWNS_PER_TURN, 0))
 
-    def player_turn(self, st, S, k, a, m):
+    # ------------------------------------------------------------------ communication
+    def squeak(self, S, k, content, m):
+        """GameWorld.squeak: deliver to ground robots within r^2 16 that are cats or teammates."""
+        x, y = S.x[k], S.y[k]
+        wx = x + jnp.repeat(jnp.arange(-4, 5), 9)
+        wy = y + jnp.tile(jnp.arange(-4, 5), 9)
+        inside = self.on_map(wx, wy) & ((wx - x) ** 2 + (wy - y) ** 2 <= C.SQUEAK_RADIUS_SQUARED)
+        occ = jnp.where(inside, S.grid[self.idx(wx, wy)], -1)
+        oc = jnp.maximum(occ, 0)
+        ok_r = m & (occ >= 0) & (occ != k) & ((S.rtype[oc] == C.CAT) | (S.team[oc] == S.team[k]))
+        rcv = jnp.zeros((self.R,), bool).at[jnp.where(ok_r, occ, self.R)].set(True, mode="drop")
+        pos = jnp.argmin(S.msg_valid, axis=1)  # first free slot
+        put = rcv & ~S.msg_valid.all(axis=1)
+        rows = jnp.arange(self.R)
+
+        def w(a, v):
+            return a.at[rows, pos].set(jnp.where(put, v, a[rows, pos]))
+
+        return S._replace(msg_valid=w(S.msg_valid, True), msg_val=w(S.msg_val, content),
+                          msg_round=w(S.msg_round, S.round), msg_x=w(S.msg_x, x), msg_y=w(S.msg_y, y),
+                          msg_sender=w(S.msg_sender, S.uid[k]), msg_seq=w(S.msg_seq, S.next_msg_seq),
+                          next_msg_seq=S.next_msg_seq + m)
+
+    def write_shared(self, S, k, index, value, m):
+        ok = (m & (S.rtype[k] == C.KING) & (index >= 0) & (index < C.SHARED_ARRAY_SIZE) & (value >= 0)
+              & (value <= C.COMM_ARRAY_MAX_VALUE) & (S.team[k] < 2))
+        tm = jnp.minimum(S.team[k], 1)
+        ix = jnp.clip(index, 0, C.SHARED_ARRAY_SIZE - 1)
+        return S._replace(shared=S.shared.at[tm, ix].set(jnp.where(ok, value, S.shared[tm, ix])))
+
+    def front_message(self, S, k):
+        """Oldest unexpired squeak in robot k's inbox -> (exists, x, y)."""
+        v = S.msg_valid[k]
+        j = jnp.argmin(jnp.where(v, S.msg_seq[k], BIG))
+        return v.any(), S.msg_x[k, j], S.msg_y[k, j]
+
+    def player_turn(self, st, S, k, steps, m):
+        """Run up to K steps [op, arg, val] in order, each checked like the engine's canX at that moment."""
         m = m & S.alive[k] & (S.team[k] < 2)
-        S, _ = self.turn(S, k, a[C.A_TURN] - 1, m & (a[C.A_TURN] > 0))
-        mv = m & (a[C.A_MOVE] > 0)
-        act_first = a[C.A_ORDER] == 1
-        S, _ = self.move(st, S, k, a[C.A_MOVE] - 1, mv & ~act_first)
-        S = self.do_action(st, S, k, a, m)
-        S, _ = self.move(st, S, k, a[C.A_MOVE] - 1, mv & act_first)
+
+        def body(i, c):
+            S, sent = c
+            op, arg, val = steps[i, C.S_OP], steps[i, C.S_ARG], steps[i, C.S_VAL]
+            live = m & S.alive[k]
+            S, _ = self.turn(S, k, arg, live & (op == C.OP_TURN))
+            S, _ = self.move(st, S, k, arg, live & (op == C.OP_MOVE))
+            S = self.do_action(st, S, k, op, arg, val, live)
+            sq = live & (op == C.OP_SQUEAK) & (sent < C.MAX_MESSAGES_SENT_ROBOT)
+            S = self.squeak(S, k, val, sq)
+            S = self.write_shared(S, k, arg, val, live & (op == C.OP_WRITE_SHARED))
+            return S, sent + sq
+
+        # only loop up to the last non-empty step (under vmap: the longest list in the batch)
+        used = steps[:, C.S_OP] != C.OP_NONE
+        n = jnp.where(used.any(), steps.shape[0] - jnp.argmax(used[::-1]), 0)
+        S, _ = jax.lax.fori_loop(0, jnp.where(m, n, 0), body, (S, i32(0)))
         return S
 
     def end_turn(self, st, S, k, key, m):
@@ -1005,6 +1079,8 @@ class Sim:
         return jax.lax.fori_loop(0, self.M, body, S)
 
     def robot_turn(self, st, S, k, a, key, m):
+        if a.ndim == 1:  # legacy [6] action vector
+            a = legacy_to_steps(a, self.K)
         S = self.begin_turn(st, S, k, m)
         S = self.player_turn(st, S, k, a, m)
         return self.end_turn(st, S, k, key, m)
@@ -1012,13 +1088,14 @@ class Sim:
     SNAP_FIELDS = ("x", "y", "hp", "dir", "rcheese", "cd_move", "cd_act", "cd_turn", "rtype", "uid", "order")
 
     def step_fn(self, st: Static, S: State, action_fn: Callable, snapshot: bool = False):
-        """Play one round. action_fn(S, slot) -> int32[ACTION_SIZE] is evaluated at each robot's turn.
+        """Play one round. action_fn(S, slot) -> int32[K, 3] steps (or a legacy int32[6]) is evaluated at each robot's turn.
 
         With snapshot=True also returns {field: int32[R]} holding each robot's state right after its
         own turn this round (what the engine writes to replays); -1 for robots that did not act.
         """
         S0 = S
         S = S._replace(round=S.round + 1)
+        S = S._replace(msg_valid=S.msg_valid & (S.msg_round > S.round - C.MESSAGE_ROUND_DURATION))
         S = self.spawn_cheese(st, S)
         limit = S.next_order
         perm = jnp.argsort(jnp.where(S.alive, S.order, BIG))
@@ -1048,5 +1125,25 @@ class Sim:
         return (S, snaps) if snapshot else S
 
     def step(self, st: Static, S: State, actions) -> State:
-        """Play one round with pre-chosen actions int32[R, ACTION_SIZE] (indexed by robot slot)."""
+        """Play one round with pre-chosen actions int32[R, K, 3] (step lists, indexed by robot slot).
+        The legacy int32[R, 6] format is converted automatically."""
+        if actions.ndim == 2:
+            actions = legacy_to_steps(actions, self.K)
         return self.step_fn(st, S, lambda S_, k: actions[k])
+
+
+def legacy_to_steps(a, K: int = 4):
+    """Convert legacy action vectors [..., 6] = [turn, move, type, target, order, cheese] to step lists
+    [..., K, 3]: turn first, then move/act or act/move depending on `order`."""
+    a = jnp.asarray(a, i32)
+    z = jnp.zeros_like(a[..., 0])
+    turn = jnp.stack([jnp.where(a[..., C.A_TURN] > 0, C.OP_TURN, 0), a[..., C.A_TURN] - 1, z], -1)
+    move = jnp.stack([jnp.where(a[..., C.A_MOVE] > 0, C.OP_MOVE, 0), a[..., C.A_MOVE] - 1, z], -1)
+    act = jnp.stack([a[..., C.A_TYPE], a[..., C.A_TARGET], a[..., C.A_CHEESE]], -1)
+    first = a[..., C.A_ORDER][..., None] == 1
+    s1 = jnp.where(first, act, move)
+    s2 = jnp.where(first, move, act)
+    steps = jnp.stack([turn, s1, s2], -2)
+    assert K >= 3, "legacy actions need max_steps >= 3"
+    pad = jnp.zeros(steps.shape[:-2] + (K - 3, 3), i32)
+    return jnp.concatenate([steps, pad], -2)
