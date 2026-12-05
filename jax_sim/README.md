@@ -85,6 +85,9 @@ Checked against the Java engine (`validation/`):
 
 ### Not modelled / differences
 
+See [limitations.md](limitations.md) for the full list, including what validation hasn't covered.
+In short:
+
 * **Communication:** squeaks, the shared array, messages and `resign` are not in the action space.
   Cats therefore never turn toward squeaks (in the engine they do in attack mode).
 * Partial cheese pickup (`pickUpCheese(loc, amount)`) is not supported; pickup takes all cheese on the tile.
