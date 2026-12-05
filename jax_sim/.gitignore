@@ -11,3 +11,5 @@ validation/*.log
 !validation/fuzz_DefaultSmall.log
 !validation/stepfuzz_DefaultSmall.bc26
 !validation/stepfuzz_DefaultSmall.log
+# copies of private competition bots (e.g. the Rush logging copy) stay local
+validation/bots/rushlog/

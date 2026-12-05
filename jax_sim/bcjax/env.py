@@ -1020,22 +1020,22 @@ class Sim:
         m = m & S.alive[k] & (S.team[k] < 2)
 
         def body(i, c):
-            S, sent = c
+            S, sent, quit = c
             op, arg, val = steps[i, C.S_OP], steps[i, C.S_ARG], steps[i, C.S_VAL]
-            live = m & S.alive[k]
+            live = m & S.alive[k] & ~quit
             S, _ = self.turn(S, k, arg, live & (op == C.OP_TURN))
             S, _ = self.move(st, S, k, arg, live & (op == C.OP_MOVE))
             S = self.do_action(st, S, k, op, arg, val, live)
             sq = live & (op == C.OP_SQUEAK) & (sent < C.MAX_MESSAGES_SENT_ROBOT)
             S = self.squeak(S, k, val, sq)
             S = self.write_shared(S, k, arg, val, live & (op == C.OP_WRITE_SHARED))
-            return S, sent + sq
+            return S, sent + sq, quit | (live & (op == C.OP_DISINTEGRATE))
 
         # only loop up to the last non-empty step (under vmap: the longest list in the batch)
         used = steps[:, C.S_OP] != C.OP_NONE
         n = jnp.where(used.any(), steps.shape[0] - jnp.argmax(used[::-1]), 0)
-        S, _ = jax.lax.fori_loop(0, jnp.where(m, n, 0), body, (S, i32(0)))
-        return S
+        S, _, quit = jax.lax.fori_loop(0, jnp.where(m, n, 0), body, (S, i32(0), jnp.bool_(False)))
+        return S, quit
 
     def end_turn(self, st, S, k, key, m):
         m = m & S.alive[k]
@@ -1082,8 +1082,11 @@ class Sim:
         if a.ndim == 1:  # legacy [6] action vector
             a = legacy_to_steps(a, self.K)
         S = self.begin_turn(st, S, k, m)
-        S = self.player_turn(st, S, k, a, m)
-        return self.end_turn(st, S, k, key, m)
+        S, quit = self.player_turn(st, S, k, a, m)
+        S = self.end_turn(st, S, k, key, m)
+        # disintegrate(): GameWorld.updateRobot destroys a terminated robot after processEndOfTurn
+        S = rset(S, k, quit & S.alive[k], hp=0)
+        return self.reap(st, S)
 
     SNAP_FIELDS = ("x", "y", "hp", "dir", "rcheese", "cd_move", "cd_act", "cd_turn", "rtype", "uid", "order")
 

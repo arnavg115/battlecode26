@@ -63,6 +63,32 @@ def read_replay(path):
     return rounds, spawned, team_stats
 
 
+def parse_log(log):
+    """{(round, engine id): [[op, arg, val], ...]} from any of the three bot log formats:
+    ACT (fuzzplayer, legacy 6-vector), STEPS (stepfuzzplayer, one line per turn),
+    STEP (rushlog, one line per call, in call order)."""
+    act_pat = re.compile(r"ACT (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)")
+    steps_pat = re.compile(r"STEPS (\d+) (\d+)((?: -?\d+ -?\d+ -?\d+)+)")
+    step_pat = re.compile(r"STEP (\d+) (\d+) (-?\d+) (-?\d+) (-?\d+)")
+    out = {}
+    for line in open(log):
+        m = act_pat.search(line)
+        if m:
+            rnd, eid, *a = map(int, m.groups())
+            out[(rnd, eid)] = [list(r) for r in np.asarray(legacy_to_steps(np.array(a), 3)).tolist()]
+            continue
+        m = steps_pat.search(line)
+        if m:
+            vals = list(map(int, m.group(3).split()))
+            out[(int(m.group(1)), int(m.group(2)))] = [vals[i:i + 3] for i in range(0, len(vals), 3)]
+            continue
+        m = step_pat.search(line)
+        if m:
+            rnd, eid, op, arg, val = map(int, m.groups())
+            out.setdefault((rnd, eid), []).append([op, arg, val])
+    return out
+
+
 def main(map_name, replay, log):
     md = load_map(map_name)
     rounds, spawned, team_stats = read_replay(replay)
@@ -72,26 +98,13 @@ def main(map_name, replay, log):
         eid_to_uid.setdefault(e, len(eid_to_uid))
     uid_to_eid = {u: e for e, u in eid_to_uid.items()}
     T = len(rounds)
-    K = 4
+    turns_log = parse_log(log)
+    K = max([4] + [len(v) for v in turns_log.values()])  # enough steps for the longest logged turn
     A = np.zeros((T + 2, len(eid_to_uid) + 1, K, C.STEP_SIZE), np.int32)
-    act_pat = re.compile(r"ACT (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)")  # fuzzplayer (legacy format)
-    steps_pat = re.compile(r"STEPS (\d+) (\d+)((?: -?\d+ -?\d+ -?\d+)+)")  # stepfuzzplayer
     n_act = 0
-    for line in open(log):
-        m = act_pat.search(line)
-        if m:
-            rnd, eid, *a = map(int, m.groups())
-            row = np.asarray(legacy_to_steps(np.array(a), K))
-        else:
-            m = steps_pat.search(line)
-            if not m:
-                continue
-            rnd, eid = int(m.group(1)), int(m.group(2))
-            vals = list(map(int, m.group(3).split()))
-            row = np.zeros((K, C.STEP_SIZE), np.int32)
-            row[:len(vals) // 3] = np.array(vals, np.int32).reshape(-1, 3)[:K]
+    for (rnd, eid), steps in turns_log.items():
         if eid in eid_to_uid and rnd <= T:
-            A[rnd, eid_to_uid[eid]] = row
+            A[rnd, eid_to_uid[eid], :len(steps)] = steps
             n_act += 1
     ops = Counter(int(t) for t in A[..., C.S_OP].ravel() if t)
     print(f"{n_act} logged turns over {T} rounds; ops used: {dict(sorted(ops.items()))}")
@@ -126,7 +139,7 @@ def main(map_name, replay, log):
             if u < 0 or eid not in recs:
                 continue
             ours = tuple(int(snaps[f][t, slot]) for f in FIELDS)
-            if ours[2] <= 0 and all(r[2] <= 0 for r in recs[eid]):
+            if ours[2] <= 0:  # died during its own turn; the engine wrote its record before destroying it
                 continue
             checked += 1
             if ours not in recs[eid] and first_bad is None:

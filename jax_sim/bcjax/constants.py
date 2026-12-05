@@ -119,7 +119,8 @@ OP_TURN = 15  # arg = direction 0..7
 OP_MOVE = 16  # arg = direction 0..7
 OP_SQUEAK = 17  # val = message content (one squeak per robot per turn)
 OP_WRITE_SHARED = 18  # kings only: arg = index 0..63, val = value 0..1023
-NUM_OPS = 19
+OP_DISINTEGRATE = 19  # ends the turn; the robot is destroyed after its end-of-turn processing
+NUM_OPS = 20
 S_OP, S_ARG, S_VAL = range(3)
 STEP_SIZE = 3
 
