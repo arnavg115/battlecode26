@@ -165,3 +165,32 @@ def test_matches_engine_stepfuzz_replay():
     out = _run("compare_fuzz.py", "DefaultSmall", "jax_sim/validation/stepfuzz_DefaultSmall.bc26",
                "jax_sim/validation/stepfuzz_DefaultSmall.log")
     assert "ALL MATCH" in out, out
+
+
+def test_multi_map_batch_matches_single_map():
+    # one batch over two maps of different sizes (grid padded to the larger) must play each game exactly
+    # like a single-map Sim: cats (BFS tables, symmetry), cheese mines and the engine RNG streams
+    names = ["DefaultSmall", "Meow"]
+    maps = [load_map(n) for n in names]
+    multi = Sim(maps, max_robots=24)
+    T = 120
+
+    def run(sim, st, axes):
+        def play(st):
+            S = sim.reset(jax.random.PRNGKey(0), st=st)
+            acts = jnp.zeros((sim.R, sim.K, 3), jnp.int32)
+
+            def body(S, _):
+                S = sim.step(st, S, acts)
+                return S, (S.x, S.y, S.hp, S.dir, S.alive, S.cheese.sum(), S.gcheese, S.winner)
+
+            return jax.lax.scan(body, S, None, length=T)[1]
+
+        return jax.tree_util.tree_map(np.asarray, jax.jit(jax.vmap(play, in_axes=(axes,)))(st))
+
+    got = run(multi, multi.static_batch([1, 0, 1]), multi.static_axes)
+    for g, mi in enumerate([1, 0, 1]):
+        single = Sim(maps[mi], max_robots=24)
+        want = run(single, single.static_batch([0]), single.static_axes)
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(a[g], b[0])

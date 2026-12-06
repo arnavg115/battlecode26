@@ -89,7 +89,9 @@ def parse_log(log):
     return out
 
 
-def main(map_name, replay, log):
+def main(map_name, replay, log, pad=None):
+    """pad: another map name; plays through a two-map Sim (grid padded to the larger map, batched
+    Static) to check that multi-map batching changes nothing."""
     md = load_map(map_name)
     rounds, spawned, team_stats = read_replay(replay)
     # engine id -> bcjax uid: initial bodies in id order, then spawns in replay order
@@ -110,20 +112,28 @@ def main(map_name, replay, log):
     print(f"{n_act} logged turns over {T} rounds; ops used: {dict(sorted(ops.items()))}")
 
     # a big inbox so a full queue can't hide a squeak mismatch (the engine's queue is unbounded)
-    sim = Sim(md, max_robots=128, max_steps=K, inbox=256)
-    S = sim.reset(jax.random.PRNGKey(0))
+    sim = Sim([md] + ([load_map(pad)] if pad else []), max_robots=128, max_steps=K, inbox=256)
+    if pad:
+        print(f"multi-map Sim: grid {sim.W}x{sim.H} for a {md.width}x{md.height} map")
+    st = sim.static_batch([0])
+    S = jax.vmap(lambda st_: sim.reset(jax.random.PRNGKey(0), st=st_), in_axes=(sim.static_axes,))(st)
     Aj = jnp.asarray(A)
 
-    def body(S, _):
-        S, snaps = sim.step_fn(sim.static, S, lambda S_, k: Aj[S_.round, jnp.clip(S_.uid[k], 0, Aj.shape[1] - 1)],
+    def body1(st, S):
+        S, snaps = sim.step_fn(st, S, lambda S_, k: Aj[S_.round, jnp.clip(S_.uid[k], 0, Aj.shape[1] - 1)],
                                snapshot=True)
         stats = jnp.stack([S.n_baby[:2], S.n_king[:2] + 10 * S.gcheese[:2], S.dirt_count[:2], S.trap_count[:2, 0],
                            S.trap_count[:2, 1], S.transferred[:2], S.cat_damage[:2]], axis=1)
         return S, (snaps, stats, S.winner, S.round)
 
+    def body(S, _):
+        S, out = jax.vmap(body1, in_axes=(sim.static_axes, 0))(st, S)
+        return S, out
+
     S, (snaps, stats, win, rnd) = jax.jit(lambda S: jax.lax.scan(body, S, None, length=T))(S)
-    snaps = {k: np.asarray(v) for k, v in snaps.items()}
-    stats = np.asarray(stats)
+    snaps = {k: np.asarray(v)[:, 0] for k, v in snaps.items()}
+    stats = np.asarray(stats)[:, 0]
+    win, rnd = np.asarray(win)[:, 0], np.asarray(rnd)[:, 0]
 
     checked, first_bad = 0, None
     for t, (rid, turns) in enumerate(rounds):
@@ -160,4 +170,10 @@ def main(map_name, replay, log):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    args = sys.argv[1:]
+    pad = None
+    if "--pad" in args:
+        i = args.index("--pad")
+        pad = args[i + 1]
+        del args[i:i + 2]
+    main(*args[:3], pad=pad)

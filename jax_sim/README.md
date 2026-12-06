@@ -42,6 +42,28 @@ print(S.winner, S.done)                                        # -1 while runnin
 `P.observe(sim, sim.static, S, team)` returns a full-information image (14 channels × H × W) plus
 a small global vector. `bench.py` shows a whole `lax.scan` rollout under one `jit`.
 
+### Different maps in one batch
+
+Give `Sim` a list of maps and every game in a batch can play a different one. All maps share one
+grid the size of the largest (smaller maps are padded with walls), so the batch compiles once:
+
+```python
+sim = Sim([load_map(m) for m in ["DefaultSmall", "Meow", "DefaultMedium"]], max_robots=64)
+ids = np.arange(1024) % 3                       # map index of each game
+st = sim.static_batch(ids)                      # per-game map data; cat BFS tables stay shared
+reset = jax.jit(jax.vmap(lambda st, k: sim.reset(k, randomize_rng=True, st=st), in_axes=(sim.static_axes, 0)))
+step = jax.jit(jax.vmap(sim.step, in_axes=(sim.static_axes, 0, 0)))
+S = reset(st, jax.random.split(jax.random.PRNGKey(0), 1024))
+S = step(st, S, acts)
+```
+
+Positions keep their real coordinates; tile arrays (`S.cheese`, `S.dirt`, ...) use the padded grid,
+index `x + sim.W * y`. Inside `step_fn`'s `action_fn`, `sim.current_static` is the game's own map,
+and `sim.mw` / `sim.mh` are its real width and height. To call other `Sim` methods yourself on a
+multi-map Sim, wrap them in `with sim.bind(st):`. Every game pays for the largest map, so group maps of
+similar size. Memory for the cat tables is `2 × N²` bytes per map on the padded grid (26 MB each at
+60×60). `bench.py --map A,B,C` spreads games over several maps.
+
 ### Actions: step lists (`int32[R, K, 3]`, one row per robot slot; cats and dead slots are ignored)
 
 Each robot gets up to `K = max_steps` steps per turn, run in order. Each step is `[op, arg, val]`:
@@ -113,7 +135,11 @@ Checked against the Java engine (`validation/`):
   transfers. About 20,500 robot-turns match. Replaying the same log with squeaks removed breaks the
   match at round 120, so squeaks really steered the cats in these games.
 
-`pytest jax_sim/tests` runs both comparisons on the DefaultSmall fixtures, plus invariant tests.
+* **Multi-map batches.** `compare_fuzz.py ... --pad DefaultLarge` replays a log through a two-map Sim
+  (60×60 grid, batched map data). DefaultSmall, Meow (multi-step) and Hike still match exactly.
+
+`pytest jax_sim/tests` runs both comparisons on the DefaultSmall fixtures, plus invariant tests and a
+check that a mixed DefaultSmall/Meow batch plays each game exactly like a single-map Sim.
 
 ### Not modelled / differences
 

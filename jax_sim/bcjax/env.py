@@ -1,8 +1,10 @@
 """Battlecode 2026 game rules as pure JAX functions.
 
-One `Sim` per map (shapes are static).  All functions take a `Static` pytree (map data shared by
-every environment in a batch) and a `State` pytree (one game), so a batch is just
-`jax.vmap(sim.step, in_axes=(None, 0, 0))`.
+One `Sim` per map or set of maps (shapes are static).  All functions take a `Static` pytree (map data)
+and a `State` pytree (one game).  One map for the whole batch:
+`jax.vmap(sim.step, in_axes=(None, 0, 0))(sim.static, S, A)`.  A different map per game (Sim built
+from a list of maps, all padded to the largest):
+`jax.vmap(sim.step, in_axes=(sim.static_axes, 0, 0))(sim.static_batch(map_ids), S, A)`.
 
 Turn structure follows GameWorld.runRound: robots act one at a time in spawn order, each turn
 being processBeginningOfTurn -> player code -> processEndOfTurn.  Player code is replaced by a
@@ -23,14 +25,32 @@ BIG = jnp.int32(2 ** 30)
 
 
 class Static(NamedTuple):
+    """Map data.  Every array is laid out on the Sim's grid (index = x + Sim.W * y); maps smaller than
+    the grid are padded with walls.  bfs holds every map of the Sim and map_id picks this game's."""
     walls: jnp.ndarray  # bool[N]
-    mines: jnp.ndarray  # int32[M]
+    mines: jnp.ndarray  # int32[M] (padded; the first n_mines are real)
     mine_pair: jnp.ndarray  # int32[M]
     mine_mask: jnp.ndarray  # bool[N]
-    bfs: jnp.ndarray  # int8[2, N, N]  (chirality, target, source)
+    bfs: jnp.ndarray  # int8[num_maps, 2, N, N]  (map, chirality, target, source) -- shared, not batched
     cat_wps: jnp.ndarray  # int32[num_cat_paths, max_wps]
     cat_wp_len: jnp.ndarray  # int32[num_cat_paths]
-    mine_thresh: jnp.ndarray  # int32[MAX_ROUNDS+1] nextFloat()*2^24 must be below this to spawn (by rounds since last)
+    mine_thresh: jnp.ndarray  # int32[MAX_ROUNDS+1] nextFloat()*2^24 must be below this to spawn -- shared
+    map_id: jnp.ndarray  # int32
+    w: jnp.ndarray  # int32 real map width
+    h: jnp.ndarray  # int32 real map height
+    sym: jnp.ndarray  # int32
+    n_mines: jnp.ndarray  # int32
+    jr_seed: jnp.ndarray  # uint32[3] java.util.Random(mapSeed) initial state
+    dirt0: jnp.ndarray  # bool[N] initial dirt
+    cheese0: jnp.ndarray  # int32[N] initial cheese
+    b_type: jnp.ndarray  # int32[NB] initial bodies (padded, b_valid marks real ones), sorted by id
+    b_team: jnp.ndarray
+    b_x: jnp.ndarray
+    b_y: jnp.ndarray
+    b_dir: jnp.ndarray
+    b_chir: jnp.ndarray
+    b_path: jnp.ndarray
+    b_valid: jnp.ndarray
 
 
 class State(NamedTuple):
@@ -119,54 +139,60 @@ def rset(S: State, k, m, **kw) -> State:
 
 
 class Sim:
-    def __init__(self, md: MapData, max_robots: int = 128, bfs: np.ndarray = None, max_steps: int = 4,
+    def __init__(self, md, max_robots: int = 128, bfs: np.ndarray = None, max_steps: int = 4,
                  inbox: int = 16):
-        """max_steps: actions (turn/move/act/squeak/...) a robot may take per turn.
+        """md: a MapData, or a list of them to run different maps in one batch (see static_batch).
+        max_steps: actions (turn/move/act/squeak/...) a robot may take per turn.
         inbox: squeak inbox slots per robot; when full, newer squeaks are dropped (keeps the oldest,
         which is what cats react to)."""
+        maps = list(md) if isinstance(md, (list, tuple)) else [md]
+        assert maps, "need at least one map"
+        self.maps = maps
+        self.md = maps[0]
         self.K = max_steps
         self.Q = inbox
-        self.md = md
-        self.W, self.H, self.N = md.width, md.height, md.num_tiles
-        self.SYM = md.symmetry
         self.R = max_robots
-        self.M = len(md.mines)
-        if bfs is None:
-            bfs = compute_bfs(md)
-
-        paths = sorted(md.cat_waypoints.keys())
-        self.cat_path_index = {cid: i for i, cid in enumerate(paths)}
-        max_wps = max([len(md.cat_waypoints[c]) for c in paths], default=1)
-        wps = np.zeros((max(len(paths), 1), max_wps), dtype=np.int32)
-        lens = np.ones((max(len(paths), 1),), dtype=np.int32)
-        for i, c in enumerate(paths):
-            wps[i, :len(md.cat_waypoints[c])] = md.cat_waypoints[c]
-            lens[i] = len(md.cat_waypoints[c])
-        mine_mask = np.zeros(self.N, dtype=bool)
-        mine_mask[md.mines] = True
-        # CheeseMine.generationProbability in double precision, as an exact threshold on nextFloat's numerator
+        # one grid for every map: the largest width x height; smaller maps are padded with walls
+        self.W, self.H = max(m.width for m in maps), max(m.height for m in maps)
+        self.N = self.W * self.H
+        self.M = max(len(m.mines) for m in maps)
+        # with one map every dimension is a Python constant; with several they come from the Static
+        self.multi = len(maps) > 1
+        self._bound = None  # Static of the game being traced (multi-map only), see bind()
         p = 1.0 - np.power(1.0 - np.float64(np.float32(0.01)), np.arange(C.MAX_ROUNDS + 1, dtype=np.float64))
-        thresh = np.ceil(p * 2.0 ** 24).astype(np.int32)
-        self.static = Static(jnp.asarray(md.walls), jnp.asarray(md.mines), jnp.asarray(md.mine_pair),
-                             jnp.asarray(mine_mask), jnp.asarray(bfs), jnp.asarray(wps), jnp.asarray(lens),
-                             jnp.asarray(thresh))
+        thresh = jnp.asarray(np.ceil(p * 2.0 ** 24).astype(np.int32))  # CheeseMine.generationProbability
+        n_paths = max(max(len(m.cat_waypoints) for m in maps), 1)
+        n_wps = max([len(v) for m in maps for v in m.cat_waypoints.values()], default=1)
+        n_bodies = max(len(m.bodies) for m in maps)
+        if bfs is not None:
+            assert len(maps) == 1, "bfs= is only for single-map Sims"
+        per_map = [self._layout(i, m, n_paths, n_wps, n_bodies, bfs) for i, m in enumerate(maps)]
+        bfs_all = jnp.asarray(np.stack([pm.pop("bfs") for pm in per_map]))
+        fields = {f: jnp.asarray(np.stack([pm[f] for pm in per_map])) for f in per_map[0]}
+        # all maps stacked on a leading axis (bfs and mine_thresh are shared by every game)
+        self.statics = Static(bfs=bfs_all, mine_thresh=thresh, **fields)
+        self.static_axes = Static(**{f: (None if f in ("bfs", "mine_thresh") else 0) for f in Static._fields})
+        self.static = self.static_for(0)
         self.NONCENTER = jnp.asarray(np.array([C.W, C.NW, C.N, C.NE, C.E, C.SE, C.S, C.SW], np.int32))
 
-        # footprint tables [type, chirality, 9] (InternalRobot.getAllPartLocations)
-        fdx = np.zeros((3, 2, 9), np.int32)
-        fdy = np.zeros((3, 2, 9), np.int32)
-        fm = np.zeros((3, 2, 9), bool)
-        for c in (0, 1):
-            fm[C.BABY, c, 0] = True
-            k = 0
-            for i in (-1, 0, 1):
-                for j in (-1, 0, 1):
-                    fdx[C.KING, c, k], fdy[C.KING, c, k], fm[C.KING, c, k] = i, -j, True
-                    k += 1
-            for k, (ox, oy) in enumerate(cat_part_offsets(self.SYM, c)):
-                fdx[C.CAT, c, k], fdy[C.CAT, c, k], fm[C.CAT, c, k] = ox, oy, True
-        self.FDX, self.FDY, self.FM = jnp.asarray(fdx), jnp.asarray(fdy), jnp.asarray(fm)
-        self.CAT_CORNER = jnp.asarray(np.array([cat_part_offsets(self.SYM, c)[0] for c in (0, 1)], np.int32))
+        # footprint tables [symmetry, type, chirality, 9] (InternalRobot.getAllPartLocations)
+        fdx = np.zeros((3, 3, 2, 9), np.int32)
+        fdy = np.zeros((3, 3, 2, 9), np.int32)
+        fm = np.zeros((3, 3, 2, 9), bool)
+        corner = np.zeros((3, 2, 2), np.int32)
+        for sym in range(3):
+            for c in (0, 1):
+                fm[sym, C.BABY, c, 0] = True
+                k = 0
+                for i in (-1, 0, 1):
+                    for j in (-1, 0, 1):
+                        fdx[sym, C.KING, c, k], fdy[sym, C.KING, c, k], fm[sym, C.KING, c, k] = i, -j, True
+                        k += 1
+                for k, (ox, oy) in enumerate(cat_part_offsets(sym, c)):
+                    fdx[sym, C.CAT, c, k], fdy[sym, C.CAT, c, k], fm[sym, C.CAT, c, k] = ox, oy, True
+                corner[sym, c] = cat_part_offsets(sym, c)[0]
+        self._FDX, self._FDY, self._FM = jnp.asarray(fdx), jnp.asarray(fdy), jnp.asarray(fm)
+        self._CAT_CORNER = jnp.asarray(corner)
         # 5x5 window used for trap triggering
         self.WDX = jnp.asarray(np.repeat(np.arange(-2, 3), 5).astype(np.int32))
         self.WDY = jnp.asarray(np.tile(np.arange(-2, 3), 5).astype(np.int32))
@@ -179,12 +205,126 @@ class Sim:
         self.ACTION_CD = jnp.asarray(C.ACTION_CD)
         self.MOVE_CD = jnp.asarray(C.MOVE_CD)
 
+    def _layout(self, map_id, md, n_paths, n_wps, n_bodies, bfs=None):
+        """One map's Static fields as numpy arrays on the shared W x H grid."""
+        W, N, M = self.W, self.N, self.M
+        own = np.arange(md.num_tiles)
+        pos = (own % md.width) + W * (own // md.width)  # map tile -> grid tile
+
+        def grid(a, fill):
+            out = np.full(N, fill, a.dtype)
+            out[pos] = a
+            return out
+
+        if bfs is None:
+            bfs = compute_bfs(md)
+        bfs_g = np.full((2, N, N), -1, np.int8)
+        for c in (0, 1):
+            bfs_g[c][np.ix_(pos, pos)] = bfs[c]
+        mines = np.zeros(M, np.int32)
+        mines[:len(md.mines)] = pos[md.mines]
+        pair = np.zeros(M, np.int32)
+        pair[:len(md.mines)] = md.mine_pair
+        mine_mask = np.zeros(N, bool)
+        mine_mask[mines[:len(md.mines)]] = True
+        paths = sorted(md.cat_waypoints.keys())
+        path_index = {cid: i for i, cid in enumerate(paths)}
+        wps = np.zeros((n_paths, n_wps), np.int32)
+        lens = np.ones(n_paths, np.int32)
+        for i, c in enumerate(paths):
+            wps[i, :len(md.cat_waypoints[c])] = pos[np.asarray(md.cat_waypoints[c], np.int64)]
+            lens[i] = len(md.cat_waypoints[c])
+        body = {f: np.zeros(n_bodies, np.int32) for f in ("b_type", "b_team", "b_x", "b_y", "b_dir", "b_chir", "b_path")}
+        valid = np.zeros(n_bodies, bool)
+        for i, b in enumerate(md.bodies):
+            for f, v in zip(body, (b.type, b.team, b.x, b.y, b.dir, b.chirality, path_index.get(b.id, 0))):
+                body[f][i] = v
+            valid[i] = True
+        return dict(walls=grid(md.walls, True), mines=mines, mine_pair=pair, mine_mask=mine_mask, bfs=bfs_g,
+                    cat_wps=wps, cat_wp_len=lens, map_id=np.int32(map_id),
+                    w=np.int32(md.width), h=np.int32(md.height), sym=np.int32(md.symmetry),
+                    n_mines=np.int32(len(md.mines)), jr_seed=J.seed_limbs(md.seed), dirt0=grid(md.dirt, False),
+                    cheese0=grid(md.cheese.astype(np.int32), 0), b_valid=valid, **body)
+
+    # ------------------------------------------------------------------ maps
+    def static_for(self, map_id: int) -> Static:
+        """Static of one map (unbatched), e.g. sim.static_for(2) for the third map."""
+        return Static(**{f: (v if self.static_axes[i] is None else v[map_id])
+                         for i, (f, v) in enumerate(zip(Static._fields, self.statics))})
+
+    def static_batch(self, map_ids) -> Static:
+        """Per-game Static for a batch: map_ids int[B] (indices into the Sim's map list).  Use with
+        in_axes=sim.static_axes, e.g.
+            jax.vmap(sim.step, in_axes=(sim.static_axes, 0, 0))(sim.static_batch(ids), S, actions)
+        Only small per-map arrays are copied per game; the cat BFS tables stay shared."""
+        ids = jnp.asarray(map_ids, i32)
+        return Static(**{f: (v if self.static_axes[i] is None else v[ids])
+                         for i, (f, v) in enumerate(zip(Static._fields, self.statics))})
+
+    def bind(self, st: Static):
+        """Context manager making map dimensions/symmetry come from `st` while tracing.  step, step_fn
+        and reset do this themselves; only needed to call other Sim methods directly on a multi-map Sim."""
+        sim = self
+
+        class _Bind:
+            def __enter__(self_):
+                self_.prev = sim._bound
+                if sim.multi:
+                    sim._bound = st
+                return st
+
+            def __exit__(self_, *exc):
+                sim._bound = self_.prev
+
+        return _Bind()
+
+    def _dyn(self, field, const):
+        if not self.multi:
+            return const
+        if self._bound is None:
+            raise RuntimeError("multi-map Sim: call this inside sim.step/step_fn/reset or `with sim.bind(st):`")
+        return getattr(self._bound, field)
+
+    @property
+    def current_static(self) -> Static:
+        """Static of the game being traced (for policies running inside step_fn); sim.static otherwise."""
+        return self._bound if self._bound is not None else self.static
+
+    @property
+    def mw(self):
+        """Real width of the current map (Python int for single-map Sims, traced for multi-map ones)."""
+        return self._dyn("w", self.md.width)
+
+    @property
+    def mh(self):
+        return self._dyn("h", self.md.height)
+
+    @property
+    def sym(self):
+        return self._dyn("sym", self.md.symmetry)
+
+    @property
+    def FDX(self):
+        return self._FDX[self.sym]
+
+    @property
+    def FDY(self):
+        return self._FDY[self.sym]
+
+    @property
+    def FM(self):
+        return self._FM[self.sym]
+
+    @property
+    def CAT_CORNER(self):
+        return self._CAT_CORNER[self.sym]
+
     # ------------------------------------------------------------------ geometry
     def on_map(self, x, y):
-        return (x >= 0) & (x < self.W) & (y >= 0) & (y < self.H)
+        return (x >= 0) & (x < self.mw) & (y >= 0) & (y < self.mh)
 
     def idx(self, x, y):
-        return jnp.clip(x, 0, self.W - 1) + self.W * jnp.clip(y, 0, self.H - 1)
+        return jnp.clip(x, 0, self.mw - 1) + self.W * jnp.clip(y, 0, self.mh - 1)
 
     def robot_at(self, S, x, y):
         return jnp.where(self.on_map(x, y), S.grid[self.idx(x, y)], -1)
@@ -412,7 +552,7 @@ class Sim:
         k = jnp.argmax(free)
         ok = m & free.any()
         d = jnp.where(d == C.CENTER,
-                      self.direction_to(x, y, jnp.int32((self.W - 1) // 2), jnp.int32((self.H - 1) // 2)), d)
+                      self.direction_to(x, y, jnp.int32((self.mw - 1) // 2), jnp.int32((self.mh - 1) // 2)), d)
         S = rset(S, k, ok, alive=True, rtype=rtype, team=team, x=x, y=y, dir=d, hp=self.HEALTH[rtype],
                  rcheese=0, cd_act=C.COOLDOWN_LIMIT, cd_move=C.COOLDOWN_LIMIT, cd_turn=C.COOLDOWN_LIMIT,
                  chir=chir, order=S.next_order, uid=S.next_uid, carrying=-1, carried_by=-1, carry_rem=0,
@@ -429,20 +569,27 @@ class Sim:
                        num_cats=S.num_cats + (ok & (rtype == C.CAT)))
         return S, ok
 
-    def reset(self, key, randomize_rng: bool = False) -> State:
+    def reset(self, key, randomize_rng: bool = False, st: Static = None) -> State:
         """New game.  By default the two java.util.Random streams are seeded like the engine
         (map seed, 1092) so cats and cheese spawns reproduce a fresh engine run exactly;
-        randomize_rng=True seeds them from `key` instead (for diverse training games)."""
-        md, R, N = self.md, self.R, self.N
+        randomize_rng=True seeds them from `key` instead (for diverse training games).
+        st: the map to play (default sim.static, the first map); in a batch pass sim.static_batch(ids)
+        with in_axes=sim.static_axes."""
+        st = self.static if st is None else st
+        with self.bind(st):
+            return self._reset(key, randomize_rng, st)
+
+    def _reset(self, key, randomize_rng, st):
+        R, N = self.R, self.N
         zi = jnp.zeros((R,), i32)
         if randomize_rng:
             key, k1, k2 = jax.random.split(key, 3)
             jr_map = J.seed_limbs_jax(jax.random.randint(k1, (), -2 ** 31, 2 ** 31 - 1))
             jr_cat = J.seed_limbs_jax(jax.random.randint(k2, (), -2 ** 31, 2 ** 31 - 1))
         else:
-            jr_map, jr_cat = jnp.asarray(J.seed_limbs(md.seed)), jnp.asarray(J.seed_limbs(1092))
+            jr_map, jr_cat = st.jr_seed, jnp.asarray(J.seed_limbs(1092))
         S = State(
-            key=key, jr_map=jr_map, jr_cat=jr_cat, round=i32(0), dirt=jnp.asarray(md.dirt), cheese=jnp.asarray(md.cheese, i32),
+            key=key, jr_map=jr_map, jr_cat=jr_cat, round=i32(0), dirt=st.dirt0, cheese=st.cheese0,
             trap=jnp.zeros((2, N), jnp.int8), trap_count=jnp.zeros((2, 2), i32),
             mine_last=jnp.zeros((self.M,), i32), grid=jnp.full((N,), -1, i32), fly=jnp.full((N,), -1, i32),
             gcheese=jnp.array([C.INITIAL_TEAM_CHEESE, C.INITIAL_TEAM_CHEESE, 0], i32),
@@ -459,9 +606,9 @@ class Sim:
             msg_val=jnp.zeros((R, self.Q), i32), msg_round=jnp.zeros((R, self.Q), i32),
             msg_x=jnp.zeros((R, self.Q), i32), msg_y=jnp.zeros((R, self.Q), i32),
             msg_sender=jnp.zeros((R, self.Q), i32), msg_seq=jnp.zeros((R, self.Q), i32), next_msg_seq=i32(0))
-        for b in md.bodies:
-            S, _ = self.spawn(S, i32(b.type), i32(b.team), i32(b.x), i32(b.y), i32(b.dir), i32(b.chirality),
-                              jnp.bool_(True), cat_path=self.cat_path_index.get(b.id, 0))
+        for i in range(st.b_valid.shape[-1]):
+            S, _ = self.spawn(S, st.b_type[i], st.b_team[i], st.b_x[i], st.b_y[i], st.b_dir[i], st.b_chir[i],
+                              st.b_valid[i], cat_path=st.b_path[i])
         return S
 
     # ------------------------------------------------------------------ movement
@@ -841,7 +988,7 @@ class Sim:
 
     def bfs_dir(self, st, S, k, tx, ty, m):
         cx, cy = self.cat_corner(S, k)
-        d = st.bfs[S.chir[k], self.idx(tx, ty), self.idx(cx, cy)].astype(i32)
+        d = st.bfs[st.map_id, S.chir[k], self.idx(tx, ty), self.idx(cx, cy)].astype(i32)
         fb = self.direction_to(cx, cy, tx, ty)
         d = jnp.where((d < 0) | (d == C.CENTER), fb, d)
         S, r = self.cat_rand_dir(S, m & (d == C.CENTER))
@@ -960,8 +1107,8 @@ class Sim:
         on_ground = S.alive & (S.carried_by < 0) & (S.throw_dir < 0)
         rat = (S.rtype != C.CAT) & on_ground & sensed
         # iteration order of GameWorld.getAllLocationsWithinRadiusSquared (x-major, flipped for chirality 1)
-        flip_x = (S.chir[k] == 1) & (self.SYM != C.SYM_HORIZONTAL)
-        flip_y = (S.chir[k] == 1) & (self.SYM != C.SYM_VERTICAL)
+        flip_x = (S.chir[k] == 1) & (self.sym != C.SYM_HORIZONTAL)
+        flip_y = (S.chir[k] == 1) & (self.sym != C.SYM_VERTICAL)
         kx = jnp.where(flip_x, -rx, rx)
         ky = jnp.where(flip_y, -ry, ry)
         tile_key = jnp.where(in_circle, kx * 1000 + ky, BIG)
@@ -1106,14 +1253,15 @@ class Sim:
         def body(j, S):
             mi, pj = st.mines[j], st.mine_pair[j]
             pi = st.mines[pj]
+            real = j < st.n_mines  # padding mines (multi-map Sims) draw nothing
             js, f = J.next_float_bits(S.jr_map)
-            spawn = f < st.mine_thresh[jnp.clip(S.round - S.mine_last[j], 0, C.MAX_ROUNDS)]
+            spawn = real & (f < st.mine_thresh[jnp.clip(S.round - S.mine_last[j], 0, C.MAX_ROUNDS)])
             r = C.SQ_CHEESE_SPAWN_RADIUS
             js2, dx = J.next_int_range(js, -r, r + 1)
             js2, dy = J.next_int_range(js2, -r, r + 1)
-            S = S._replace(jr_map=jnp.where(spawn, js2, js))
-            pdx = dx if self.SYM == C.SYM_HORIZONTAL else -dx
-            pdy = dy if self.SYM == C.SYM_VERTICAL else -dy
+            S = S._replace(jr_map=jnp.where(real, jnp.where(spawn, js2, js), S.jr_map))
+            pdx = jnp.where(self.sym == C.SYM_HORIZONTAL, dx, -dx)
+            pdy = jnp.where(self.sym == C.SYM_VERTICAL, dy, -dy)
             mx, my = mi % self.W, mi // self.W
             px, py = pi % self.W, pi // self.W
             ok = (self.on_map(mx + dx, my + dy) & self.on_map(px + pdx, py + pdy)
@@ -1152,7 +1300,14 @@ class Sim:
         With mem (any pytree, e.g. per-robot policy memory), action_fn is called as
         action_fn(S, slot, mem) -> (steps, mem) and mem is threaded through every robot's turn;
         the result then also includes the updated mem: (S, mem) or (S, snaps, mem).
+
+        On a multi-map Sim, st is the game's own map (sim.static_batch(ids) under vmap with
+        in_axes=sim.static_axes); inside action_fn, sim.current_static is that same Static.
         """
+        with self.bind(st):
+            return self._step_fn(st, S, action_fn, snapshot, mem)
+
+    def _step_fn(self, st, S, action_fn, snapshot, mem):
         S0 = S
         S = S._replace(round=S.round + 1)
         S = S._replace(msg_valid=S.msg_valid & (S.msg_round > S.round - C.MESSAGE_ROUND_DURATION))

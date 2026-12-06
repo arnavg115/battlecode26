@@ -27,8 +27,9 @@ how to use bcjax; this file is what to keep in mind before trusting results from
 
 - **Robot cap.** Each game has `max_robots` slots (default 64–128, including cats). When they're
   full, new rats silently fail to spawn.
-- **One map per `Sim`.** Array shapes depend on map size, so a batch can't mix maps. Use one `Sim`
-  (and one compile) per map.
+- **Mixed-map batches cost the largest map's price.** A `Sim` built from several maps pads them all to
+  the largest width × height, so a 30×30 game in a batch with a 60×60 map costs as much as a 60×60
+  game. Maps not in the `Sim`'s list need a new `Sim` and a new compile.
 - **Engine bugs are copied on purpose,** to match the engine exactly:
   - the carrying cooldown multiplier is `(int)1.5 == 1`, so carrying never slows you;
   - a baby rat that becomes a king still counts in `n_baby`, which raises rat build cost and
@@ -91,8 +92,8 @@ What has **not** been checked:
 - **Java is needed for exact cats.** `BfsTable.java` builds the cat pathfinding table. Without
   Java, a JAX fallback breaks ties differently, so cats can pick different (equally short) paths
   and the exact-match tests fail.
-- **Memory:** the cat pathfinding table is `2 × N²` bytes per map (about 26 MB for 60×60).
-  It is shared across the batch.
+- **Memory:** the cat pathfinding table is `2 × N²` bytes per map on the (padded) grid, about 26 MB
+  for 60×60. Each map's table is shared by every game on that map, but a 20-map Sim holds 20 of them.
 - **Tested setup:** only Python 3.9 with JAX 0.4.30 on macOS arm64 CPU. Vision-cone checks use
   float32 math, so results on other hardware should be confirmed with the test suite (the notebook
   does this).
